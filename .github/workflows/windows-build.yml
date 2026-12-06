@@ -1,0 +1,38 @@
+# Windows installers on demand, without a release: builds the .msi and the NSIS -setup.exe (unsigned, no update
+# files) and keeps them as a workflow artifact for 14 days. Runs only by hand: Actions → windows-build → Run
+# workflow. For releases see release-desktop.yml.
+name: windows-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Windows installers
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @open-model-viewer/desktop tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: open-model-viewer-windows-${{ github.sha }}
+          path: |
+            target/release/bundle/msi/*.msi
+            target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
