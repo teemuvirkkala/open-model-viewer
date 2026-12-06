@@ -1,13 +1,10 @@
 # Windows installers on demand, without a release: builds the .msi and the NSIS -setup.exe (unsigned, no update
-# files) and keeps them as a workflow artifact for 14 days. Run it from Actions → windows-build → Run workflow; it
-# also runs on a pull request that changes this file. For releases see release-desktop.yml.
+# files) and keeps them as a workflow artifact for 14 days. Runs only by hand: Actions → windows-build → Run
+# workflow. For releases see release-desktop.yml.
 name: windows-build
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/windows-build.yml"
 
 permissions:
   contents: read
