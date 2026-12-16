@@ -1,7 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 // The data area under the 3D view: the tables (rooms, elements) with grouping, columns, sorting, sums and exports.
-import { type Dataset, delimited, type Group, groupTree, sums, workbook } from "@open-model-viewer/takeoff";
+import { type Dataset, type Group, groupTree, sums } from "@open-model-viewer/takeoff";
 import {
   ChevronDown,
   ChevronUp,
@@ -18,16 +18,19 @@ import { useEffect, useMemo, useState } from "react";
 import { fixed } from "../format.ts";
 import { formatNumber, t as tr, useT } from "../i18n/index.ts";
 import { session } from "../session.ts";
-import { setUi, toast, ui, useUi } from "../store.ts";
+import { SCOPES, setUi, toast, useUi } from "../store.ts";
+import { tableFile, tableText } from "../table-file.ts";
 import { ColumnsMenu, GroupMenu } from "./ColumnMenus.tsx";
 import { DataTable } from "./DataTable.tsx";
 import { dragResize } from "./drag.ts";
 import { Menu, useMenu } from "./Menu.tsx";
+import { Notes } from "./Notes.tsx";
 
 const MIN_H = 120;
 const VIEW_MIN = 160;
 
-/** Re-renders on every change that alters a table (model, language, columns, value/sum, grouping, sort, tab). */
+/** Re-renders on every change that alters a table (model, language, columns, value/sum, grouping, sort, tab, the
+ *  elements it is made of). */
 export function useTableState() {
   const tab = useUi((s) => s.tab);
   const dataVersion = useUi((s) => s.dataVersion);
@@ -37,6 +40,8 @@ export function useTableState() {
   const filters = useUi((s) => s.filters);
   const sort = useUi((s) => s.sort);
   const model = useUi((s) => s.model);
+  // visibility and selection only while the table is made of them
+  useUi((s) => (s.scope === "visible" ? s.visVersion : s.scope === "selected" ? s.scopeIds : null));
   const d = model ? session.dataset(tab) : undefined;
   return { d, tab, dataVersion, columns, grouping, aggregate, filters, sort };
 }
@@ -84,6 +89,7 @@ export function DataArea() {
           {open ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
         </button>
         <Tabs />
+        {d && <ScopeSwitch />}
         {d && (
           <GroupingButton
             d={d}
@@ -105,6 +111,7 @@ export function DataArea() {
         )}
         {d && <ColumnsButton d={d} />}
         {d && <FilterBar d={d} />}
+        <Notes />
         <span className="grow" />
         {d && <SumSummary d={d} />}
         <Exports d={d} />
@@ -135,7 +142,29 @@ function Tabs() {
           onClick={() => setUi({ tab: d.id, sort: { key: null, dir: 1 } })}
           data-testid={`tab-${d.id}`}
         >
-          {d.label} <span className="count">{formatNumber(d.rows.length)}</span>
+          {d.label} <span className="count">{formatNumber(session.rowsOf(d).length)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** The tables of all elements, the visible or the selected ones. */
+function ScopeSwitch() {
+  const { t } = useT();
+  const scope = useUi((s) => s.scope);
+  return (
+    <div className="segmented" role="group" aria-label={t("table.scope.label")} data-testid="scope">
+      {SCOPES.map((x) => (
+        <button
+          key={x}
+          type="button"
+          aria-pressed={x === scope}
+          title={t(`table.scope.${x}Hint`)}
+          onClick={() => session.setScope(x)}
+          data-testid={`scope-${x}`}
+        >
+          {t(`table.scope.${x}`)}
         </button>
       ))}
     </div>
@@ -265,7 +294,7 @@ function FilterBar({ d }: { d: Dataset }) {
         title={t("table.selectRowsHint")}
         onClick={() =>
           session.select({
-            ids: session.view(d).rows.map((r) => r.id),
+            ids: [...session.withCopies(session.view(d).rows.map((r) => r.id))],
             title: t("table.filteredRows"),
             fromTable: true,
           })
@@ -318,13 +347,9 @@ function download(data: BlobPart, name: string, type: string): void {
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 
-const baseName = (d: Dataset) =>
-  `${session.fileName || "model"}_${d.label.toLowerCase().replace(/\s+/g, "_")}`.replace(/[\\/:*?"<>|]+/g, "_");
-
 function Exports({ d }: { d: Dataset | undefined }) {
-  const { t, L } = useT();
+  const { t } = useT();
   const menu = useMenu();
-  const textOf = (sep: string) => (d ? delimited(session.view(d), session.keysOf(d), ui().sort, sep, L) : "");
   const lineCount = (s: string) => s.split("\r\n").length - 2; // header and total excluded
   const item = (Icon: typeof Copy, label: string, hint: string, testid: string, act: () => void | Promise<void>) => (
     <button
@@ -360,23 +385,21 @@ function Exports({ d }: { d: Dataset | undefined }) {
       {menu.anchor && d && (
         <Menu anchor={menu.anchor} onClose={menu.close} label={t("export.menu")} align="end">
           {item(FileSpreadsheet, t("export.excel"), t("export.excelHint"), "export-xlsx", () => {
-            const keys = session.keysOf(d);
-            download(
-              workbook(session.view(d), keys, ui().sort, L) as BlobPart,
-              `${baseName(d)}.xlsx`,
-              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            );
+            const { name, data } = tableFile(d, "xlsx");
+            download(data as BlobPart, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
             toast(
-              keys.length ? tr("export.toExcelGrouped", { table: d.label }) : tr("export.toExcel", { table: d.label }),
+              session.keysOf(d).length
+                ? tr("export.toExcelGrouped", { table: d.label })
+                : tr("export.toExcel", { table: d.label }),
             );
           })}
           {item(FileText, t("export.csv"), t("export.csvHint"), "export-csv", () => {
-            const text = textOf(L.csvSep);
-            download(`\uFEFF${text}`, `${baseName(d)}.csv`, "text/csv;charset=utf-8");
-            toast(tr("export.rowsToCsv", { table: d.label, count: lineCount(text) }));
+            const { name, data } = tableFile(d, "csv");
+            download(data as BlobPart, name, "text/csv;charset=utf-8");
+            toast(tr("export.rowsToCsv", { table: d.label, count: lineCount(new TextDecoder().decode(data)) }));
           })}
           {item(Copy, t("export.copy"), t("export.copyHint"), "export-copy", async () => {
-            const text = textOf("\t");
+            const text = tableText(d, "\t");
             try {
               await navigator.clipboard.writeText(text);
             } catch {

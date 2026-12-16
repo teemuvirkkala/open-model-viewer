@@ -29,6 +29,21 @@ describe("readIndex", () => {
     expect(storey.children.map((c) => c.id).sort((a, b) => a - b)).toEqual([100, 200, 300, 400]);
   });
 
+  it("reads the file's header, its escapes decoded, in every IFC version", async () => {
+    const header = async (ifc: string) => (await readIndex(new TextEncoder().encode(ifc))).header;
+    const file = readFileSync(new URL("../../../test-models/omv-index-features.ifc", import.meta.url), "utf8");
+    for (const schema of ["IFC2X3", "IFC4", "IFC4X3_ADD2"])
+      expect(await header(file.replace("FILE_SCHEMA(('IFC4'))", `FILE_SCHEMA(('${schema}'))`))).toEqual({
+        author: "Äijä O'Brien, Toinen; Tekijä",
+        organization: "OY Kömi (Testi, Oy)",
+        application: "Mallintaja 1.0",
+        time: "2026-12-04T00:00:00",
+      });
+    const none = { author: "", organization: "", application: "", time: "" };
+    expect(await header(file.replace(/FILE_NAME.*/, "FILE_NAME($,$,$,$,$,$,$);"))).toEqual(none);
+    expect(await header(file.replace(/FILE_NAME.*\n/, ""))).toEqual(none);
+  });
+
   it("indexes elements by class with their storey", () => {
     expect(m.ofClass("IfcWall")).toEqual([100, 400]);
     expect(m.cls(300)).toBe("IfcPipeSegment");
@@ -64,7 +79,32 @@ describe("readIndex", () => {
     expect(pipe?.systems).toEqual(["KV1 (01)"]);
     expect(pipe?.systemTypes).toEqual(["Käyttövesi"]);
     expect(set(300, "FI_Järjestelmä")?.fromGroup).toBe(true);
-    expect(prop(300, "System", "Type")).toBe("DOMESTICCOLDWATER");
+    // the type FI_Järjestelmä gives, not the PredefinedType
+    expect(prop(300, "System", "Type")).toBe("Käyttövesi");
+  });
+
+  it("gives a system without a type its FI_Järjestelmä name, not its code", async () => {
+    // as a MagiCAD export: the IFC name is the code, FI_Järjestelmä has only the name and the code
+    const file = readFileSync(SAMPLE, "latin1")
+      .replace("'KV1 (01)',$,$,$,.DOMESTICCOLDWATER.", "'LSI001','LSI001',$,$,.NOTDEFINED.")
+      .replace(
+        /'J\\X2\\00E4\\X0\\rjestelm\\X2\\00E4\\X0\\tyyppi'/,
+        "'06 J\\X2\\00E4\\X0\\rjestelm\\X2\\00E4\\X0\\n nimi'",
+      )
+      .replace(
+        "IFCLABEL('K\\X2\\00E4\\X0\\ytt\\X2\\00F6\\X0\\vesi')",
+        "IFCTEXT('21.1 - L\\X2\\00E4\\X0\\mmitys - paluu')",
+      );
+    const x = new ModelIndex(await readIndex(new TextEncoder().encode(file)));
+    expect(x.get(300)?.systems).toEqual(["LSI001"]);
+    expect(x.get(300)?.systemTypes).toEqual(["21.1 - Lämmitys - paluu"]);
+    // the System set says no type the model does not give: neither NOTDEFINED nor the name
+    expect(
+      x
+        .allSets(300)
+        .find((s) => s.name === "System")
+        ?.props.map((p) => p.name),
+    ).toEqual(["Name", "Code", "IFC class"]);
   });
 
   it("stores a set shared by elements once", () => {

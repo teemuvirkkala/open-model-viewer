@@ -12,6 +12,7 @@
     "group": "Group",
     "selection": "Selection",
     "back": "Back",
+    "searchClear": "Clear the search",
     "on": "on"
   },
   "top": {
@@ -33,6 +34,20 @@
     "add": "Add model",
     "addHint": "Open IFC files next to the open models (federation); dropped files are added too",
     "close": "Close {{name}}"
+  },
+  "tools": {
+    "label": "Tools",
+    "structure": "Structure",
+    "structureHint": "The model's parts as a tree",
+    "transparency": "Transparency",
+    "transparencyHint": "Make parts see-through",
+    "section": "Section",
+    "sectionHint": "Cut the model open",
+    "measure": "Measure",
+    "measureHint": "The distance between two points",
+    "noModel": "Open a model first",
+    "properties": "Properties",
+    "propertiesHint": "The selected element's data"
   },
   "file": {
     "dropTitle": "Drop an IFC file here",
@@ -68,17 +83,37 @@
       "spatialHint": "site › building › storey",
       "storey": "By storey",
       "storeyHint": "storey › class",
-      "type": "By type",
+      "type": "By class and type",
       "typeHint": "class › type",
+      "material": "By material",
+      "materialHint": "material › class",
       "system": "By system type",
-      "systemHint": "system type › class"
+      "systemHint": "system type › class",
+      "layer": "By layer",
+      "layerHint": "layer › class",
+      "model": "By model",
+      "modelHint": "model › class"
     },
+    "off": {
+      "storey": "The model has no storeys",
+      "type": "The model has no elements",
+      "material": "The model has no materials",
+      "system": "The model has no systems",
+      "layer": "The model has no layers",
+      "model": "Only one model is open"
+    },
+    "grouping": "Grouping",
+    "search": "Search the tree",
+    "searchHint": "Search by name, type, class or GlobalId",
+    "allModels": "All models",
     "noStorey": "(no storey)",
     "noType": "(no type)",
+    "noMaterial": "(no material)",
     "noSystem": "(no system)",
-    "classes": "Classes",
+    "noLayer": "(no layer)",
     "empty": "Open a model to see its site, buildings and storeys.",
-    "showHide": "Show / hide"
+    "showHide": "Show / hide",
+    "opacity": "Visibility"
   },
   "view": {
     "selected_one": "{{count, number}} selected",
@@ -90,6 +125,8 @@
     "isolate": "Show only these (I)",
     "showAll": "Show all",
     "showAllHint": "Show all (Shift+H)",
+    "seeThrough": "Make see-through",
+    "solid": "Make solid again",
     "clear": "Clear the selection (Esc)",
     "allVisible": "All visible",
     "cube": {
@@ -102,16 +139,64 @@
       "label": "View cube"
     }
   },
+  "section": {
+    "start": "Click a surface to cut there",
+    "move": "Drag the arrow to move the cut, or Ctrl + wheel",
+    "storey": "At a storey",
+    "flip": "Flip",
+    "remove": "Remove",
+    "removeAll": "Remove all",
+    "done": "Done: keeps the cut (Esc)"
+  },
+  "measure": {
+    "first": "Click the first point",
+    "second": "Click the second point",
+    "horizontal": "horizontal {{value}}",
+    "vertical": "vertical {{value}}",
+    "remove": "Remove",
+    "done": "Done (Esc)"
+  },
   "inspector": {
     "title": "Properties",
     "empty": "Select an element in the model, the tree or the table.",
     "noModel": "Open a model and select an element.",
+    "oneOnly": "Select one element",
     "elementsSelected_one": "{{count, number}} element selected",
     "elementsSelected_other": "{{count, number}} elements selected",
     "byClass": "By class",
-    "basics": "Basics",
-    "noSets": "No property or quantity sets.",
     "ofIdentical": "1 / {{count, number}} identical",
+    "id": "IFC id",
+    "model": "Model",
+    "code": "Code",
+    "place": {
+      "IfcSite": "Site",
+      "IfcBuilding": "Building",
+      "IfcBuildingStorey": "Storey",
+      "IfcSpace": "Space"
+    },
+    "group": {
+      "what": "Basics",
+      "where": "Location",
+      "belongs": "Belongs to"
+    },
+    "views": "Views",
+    "view": {
+      "info": "Info",
+      "quantities": "Quantities",
+      "properties": "Properties"
+    },
+    "search": "Search the properties",
+    "noHits": "Nothing found for “{{text}}”.",
+    "noQuantities": "This element has no quantities.",
+    "noProperties": "This element has no property sets.",
+    "openAll": "Open all",
+    "closeAll": "Close all",
+    "file": {
+      "format": "Format",
+      "application": "Made with",
+      "author": "Made by",
+      "time": "Made on"
+    },
     "kind": {
       "qto": "quantities",
       "type": "type",
@@ -142,6 +227,22 @@
       "Quantities": "Quantities",
       "Properties": "Properties"
     }
+  },
+  "notes": {
+    "title": "About the count",
+    "models_one": "{{count, number}} part is in several models. Counted once.",
+    "models_other": "{{count, number}} parts are in several models. Counted once.",
+    "model_one": "{{count, number}} part is in the model several times in the same place. Counted once.",
+    "model_other": "{{count, number}} parts are in the model several times in the same place. Counted once.",
+    "differ_one": "The figures of {{count, number}} part differ: the first one's are used.",
+    "differ_other": "The figures of {{count, number}} parts differ: the first one's are used.",
+    "apart_one": "{{count, number}} part has the same GUID as another in a different place. All are counted.",
+    "apart_other": "{{count, number}} parts have the same GUID in different places. All are counted.",
+    "unsure_one": "{{count, number}} part has the same GUID as another, and it is not sure that they are the same part. All are counted.",
+    "unsure_other": "{{count, number}} parts have the same GUID, and it is not sure that they are the same part. All are counted.",
+    "wholes_one": "{{count, number}} whole and its parts are both in the sum.",
+    "wholes_other": "{{count, number}} wholes and their parts are both in the sum.",
+    "show": "Show"
   },
   "table": {
     "data": "Data",
@@ -183,7 +284,23 @@
     "colMenu": "{{name}}: column menu",
     "headerHint": "Click: sort · menu or right click: group, hide · drag: move, or onto Grouping",
     "keepOneCol": "At least one column stays visible",
-    "noRows": "No rows.",
+    "empty": {
+      "none": "No rows.",
+      "filters": "No row passes the filters.",
+      "spaces": "The spaces are not shown in the 3D view (Structure › By class and type › Spaces).",
+      "visible": "Nothing in this table is visible in the 3D view.",
+      "selection": "Nothing is selected.",
+      "selected": "Nothing selected is in this table."
+    },
+    "scope": {
+      "label": "Elements in the table",
+      "all": "All",
+      "allHint": "All elements",
+      "visible": "Visible",
+      "visibleHint": "Only the elements visible in the 3D view",
+      "selected": "Selected",
+      "selectedHint": "Only the selected elements"
+    },
     "value": "Value",
     "sum": "Sum",
     "valueHint": "Show the value; a group or the total shows it where all its rows have the same one (can be grouped by)",
@@ -240,12 +357,20 @@
     "visible_one": "{{count, number}} element visible",
     "visible_other": "{{count, number}} elements visible",
     "readIn": "read in {{seconds}} s",
-    "mouseHelp": "Left drag orbits · right drag pans · wheel zooms · click selects (Ctrl/Shift adds) · double-click focuses · [ ] \\ panels"
+    "mouseHelp": "Left drag orbits · right or middle drag pans · wheel zooms · click selects (Ctrl adds, Shift a range) · double-click focuses · [ ] \\ panels"
   },
   "panels": {
-    "left": "Structure panel ([)",
-    "right": "Properties panel (])",
+    "right": "Properties panel",
     "data": "Data area (\\)"
+  },
+  "assistant": {
+    "whole": "Whole model",
+    "visible": "Visible",
+    "selected": "Selected",
+    "elements": "{{n}} of {{all}} elements",
+    "rooms": "{{n}} of {{all}} rooms",
+    "missing": "{{column}}: {{n}} of {{all}} have no figure in the model and are not in the sum",
+    "varies": "varies"
   },
   "about": {
     "title": "About Open Model Viewer",

@@ -14,7 +14,18 @@ import { displayCoverage } from "./golden/coverage.ts";
 import { checkInvariants } from "./golden/invariants.ts";
 
 const dir = new URL("../../../test-models/", import.meta.url);
-const NATIVE = ["omv-sample", "omv-index-features", "omv-index-ifc2x3", "omv-synthetic"];
+const NATIVE = [
+  "omv-sample",
+  "omv-index-features",
+  "omv-index-ifc2x3",
+  "omv-layers",
+  "omv-synthetic",
+  "omv-units",
+  "omv-units-feet",
+  "omv-unplaced",
+  "omv-copies-a",
+  "omv-copies-b",
+];
 
 let s: Synthetic;
 let m: ModelIndex;

@@ -16,6 +16,32 @@ The data area under the 3D view turns the model into tables, in the spirit of qu
 
 Columns with no value in the model are left out: an MEP model has no areas, an architectural one no systems.
 
+## Parts that are in the models more than once
+
+Two models often have the same part: an architect's and a structural engineer's model the same wall. A part with the
+same GUID, the same class and the same place (within a millimetre) is **one row and counted once**; the row has the
+figures of the model opened first. Parts with the same GUID in different places are all counted, and so are those whose
+place is not known: rather a part too many, with a note, than one missing.
+
+When there is something to know, a warning button with a number is at the top of the data area. It opens a list: how
+many parts were counted once (and whether their figures differ between the models), how many have the same GUID but
+were all counted, and how many wholes have a figure in the sum beside their parts. **Show** selects those parts. When
+you open or close a model, everything is counted again.
+
+## All, visible or selected
+
+The switch at the top of the data area chooses which elements the tables are made of:
+
+- **All** (at first): every element of the open models, whatever the 3D view shows.
+- **Visible**: the elements the 3D view shows, so nothing hidden. See-through elements are
+  visible. An element without a shape of its own, such as a stair made of flights, is in the table while one of its
+  parts is visible. Rooms are there when spaces are shown.
+- **Selected**: the elements selected in the 3D view or in the structure tree. A click on a table row selects it and
+  leaves the other rows in the table; click **Selected** again to keep only what is selected now.
+
+Groups, counts, sums, filters and exports are then of these elements. The table follows as you hide, show and select.
+A section cut does not change it. The choice is not saved: the app starts with All.
+
 ## Columns from the model's properties
 
 Add any property or quantity the selected elements have as a column (Pset_WallCommon, Qto_…, material,
@@ -36,15 +62,21 @@ A column of figures is shown as a value or summed:
 
 Quantity sets (Qto_…, `IfcElementQuantity`) are summed and everything else is a value until you choose otherwise in
 the column's header menu (**Value** / **Sum**). The choice follows the property set and property name, so it applies to
-every model that has the same property, and it is remembered on your device. The unit comes from the value's measure
-type (m, m², m³, kg, pcs); a figure without one is shown as it is. Text columns are values as before.
+every model that has the same property, and it is remembered on your device. The unit is the one the model
+states, in SI units (m, m², m³, kg, m³/s, W, Pa …; [how](./data-correctness.md#how-figures-are-calculated)); a figure without one is shown as
+it is. A property that has different units in the open models is a text column: its figures are not added up. Text columns are values as before.
 
 The exports follow the table: a summed column has its sums in the CSV and the workbook, a value column its values.
 
 ## Group, sort and sum
 
 Group by one or more columns (for example class → storey → type). Every group shows its count and sums;
-groups can be opened and closed. Selecting rows selects the elements in 3D, and the other way round.
+groups can be opened and closed. Selecting rows selects the elements in 3D, and the other way round. Ctrl + click (Cmd on a Mac) adds or removes a row and
+Shift + click selects a range, group rows too; double-click focuses on the row's elements
+([selecting](./viewing#select-and-read-properties)).
+
+The model's layers are the **Layers** column of the elements table, hidden until you show it or group by it. An element
+on several layers is one row in the group of them all (`A / B`), so nothing is counted twice.
 
 ## Filter
 

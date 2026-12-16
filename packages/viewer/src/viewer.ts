@@ -6,8 +6,14 @@
 // Meshes arrive in batches while a model is still being meshed. Every batch becomes merged meshes per transparency
 // (vertex colours, double-sided: IFC's triangle winding is unreliable), and each element knows its triangles' range
 // there, so a pick tests only the triangles of the elements whose box the ray meets. Selection recolours an element's
-// vertices; hiding collapses its triangles (the original indexes are kept aside only for meshes that have hidden
+// vertices; hiding leaves its triangles out of the indexes drawn (a copy of them, kept only for meshes that have hidden
 // elements). The scene is drawn only when something changed – an idle view costs no GPU time.
+//
+// See-through elements (`setSeeThrough`) are drawn faint and the ray passes them. Only a mesh that has some gets a
+// faint twin, so the normal view costs nothing: the twin shares the mesh's geometry – a merged mesh's indexes are put
+// solid ones first, then the faint ones, and each of the two draws its share; an instanced mesh's twin has matrices of
+// its own; a tile's twin finds its parts in the colour table. The faint ones are drawn after the solid ones, as glass
+// is, and leave no depth: what is behind one shows through it as much as the slider says, solid or not.
 //
 // Repeated geometry (IFClite gives a batch's repeated elements once, with each occurrence's place) is drawn instanced:
 // a template is uploaded once – found again by its contents when a later batch brings it too – and one instanced mesh
@@ -26,6 +32,9 @@
 // The camera turns about the point under the pointer and zooms toward the point under the cursor. Both find that point
 // with one ray, cast on press and at the start of a wheel gesture (never per move): the elements' boxes cull, then only
 // the triangles of the boxes the ray meets are tried. The view cube in the corner is CSS, not a second scene.
+//
+// A section cut (section.ts) takes away part of what is drawn: the meshes are in its group, and the ray starts and ends
+// where its planes do.
 //
 // The desktop app's large models come as geometry tiles (tile-format.ts): the GPU's own layout – positions as u16
 // fractions of the tile's cube with the vertex's part in the fourth component, normals in 4 bytes, 12 bytes a vertex –
@@ -53,6 +62,11 @@ import {
   type HeldArrays,
   type ViewerVariant,
 } from "./debug.ts";
+import { drawn } from "./drawn.ts";
+import { Measure } from "./measure.ts";
+import { Section } from "./section.ts";
+import type { CapModel, CapPart } from "./section-caps.ts";
+import { type CutMesh, crosses } from "./section-math.ts";
 import { decodeTile } from "./tile-format.ts";
 import { type CubeLabels, type Dir, ViewCube, viewDirection } from "./viewcube.ts";
 
@@ -103,26 +117,36 @@ export interface TileSource {
   load(index: number): Promise<ArrayBuffer>;
   /**
    * The nearest triangle the ray meets farther than `near`, of the candidates (elements: their box's distance along
-   * the ray and their parts as [tile, part]), nearest box first; null for none.
+   * the ray and their parts as [tile, part]), nearest box first, and its normal (unit, either way); null for none.
    */
   pick(
     ray: TileRay,
     candidates: { boxDistance: number; parts: [number, number][] }[],
     near: number,
-  ): Promise<{ candidate: number; distance: number } | null>;
+  ): Promise<{ candidate: number; distance: number; normal: [number, number, number] } | null>;
 }
 
 export interface ViewerOptions {
   /** Colour of selected elements. */
   highlight?: THREE.ColorRepresentation;
-  /** IFC classes hidden when they arrive (spaces cover the rooms' contents). Upper or schema case. */
+  /** IFC classes set aside when they arrive (spaces cover the rooms' contents; see `setAside`). Upper or schema case. */
   hiddenClasses?: string[];
+  /** How opaque see-through elements are, 0–1. */
+  seeThroughOpacity?: number;
   /** WebGL 2 even where WebGPU is available. */
   forceWebGL?: boolean;
   /** How much of a geometry tile is drawn (cull.ts); what is not given keeps its default (`CULLING_DEFAULTS`). */
   culling?: Partial<Culling>;
   /** Drawing variants for measurements only (see debug.ts); without it the view draws as it always does. */
   debug?: ViewerDebug;
+}
+
+/** What the view's clicks go to while a tool is on, instead of selecting. */
+export interface ViewTool {
+  /** A click: the face under the pointer, or null. */
+  click(hit: RayHit | null): void;
+  /** The pointer moves with no button down: the face under it, or null (also when it leaves). */
+  hover(hit: RayHit | null): void;
 }
 
 /** Benchmarks' variants of the view. */
@@ -158,13 +182,17 @@ export interface ViewerDebugStats {
 }
 
 /**
- * A merged mesh: one batch of one model, one transparency. Its positions and indexes stay here (the ray needs them;
- * hiding rewrites the indexes); its normals and colours only until the GPU has them (see `release`).
+ * A merged mesh: one batch of one model, one transparency. Its positions and indexes stay here (the ray needs them);
+ * its normals and colours only until the GPU has them (see `release`).
  */
 interface Chunk {
   slot: number;
   mesh: THREE.Mesh;
-  /** Its geometry's index and position arrays (for the ray; hiding rewrites the index in place). */
+  /** Draws its see-through elements (null: it has none). */
+  ghost: THREE.Mesh | null;
+  material: THREE.Material;
+  /** Its indexes and positions (for the ray). The geometry draws these indexes, or a copy without the hidden elements
+   *  and with the see-through ones last (drawn.ts). */
   ind: Uint16Array | Uint32Array;
   pos: Float32Array;
   /** Its normals and colours while the GPU does not have them yet; null after. */
@@ -174,9 +202,6 @@ interface Chunk {
   parts: Part[];
   /** Triangle ranges by element, in triangle order. */
   ranges: { id: number; start: number; count: number }[];
-  /** The original indexes, kept once an element of this mesh was hidden. */
-  orig: Uint16Array | Uint32Array | null;
-  hidden: number;
 }
 
 /** Vertices a merged mesh takes at most where it can: its indexes then fit in 16 bits (half the bytes of 32). */
@@ -216,9 +241,10 @@ interface InstGroup {
   alpha: number;
   /** Null until its first write; made anew (larger) when its occurrences outgrow it. */
   mesh: THREE.InstancedMesh | null;
+  /** Draws its see-through occurrences (null: it has none). */
+  ghost: THREE.InstancedMesh | null;
   /** In instance order. */
   parts: InstPart[];
-  hidden: number;
   box: THREE.Box3;
 }
 
@@ -240,7 +266,9 @@ interface TileMesh {
   index: number;
   source: TileSource;
   meshes: THREE.Mesh[];
-  /** The parts' colours as drawn (sRGB bytes; alpha 255 shown, 0 hidden), TABLE_WIDTH parts a row. */
+  /** The same geometries drawing the see-through parts (empty: it has none). */
+  ghosts: THREE.Mesh[];
+  /** The parts' colours as drawn (sRGB bytes; alpha 255 shown, TEXEL_FAINT see-through, 0 hidden), TABLE_WIDTH a row. */
   table: THREE.DataTexture;
   texels: Uint8Array;
   /** Each part's element and own colour (sRGB bytes, 3 a part). */
@@ -248,6 +276,8 @@ interface TileMesh {
   rgb: Uint8Array;
   /** Its meshes' arrays are here (not yet on the GPU, or read again after the GPU dropped the view). */
   loaded: boolean;
+  /** Being read again: not drawn until it is here. */
+  waiting: boolean;
   /** Its meshes' elements by size (largest first), for leaving out what is too small to see (cull.ts). */
   orders: SizeOrder[];
   /** Its box in the view's frame. */
@@ -276,9 +306,18 @@ const U16 = 65535;
 const COLLAPSED = new Float32Array(16);
 COLLAPSED[15] = 1;
 
+/** Why the option's `hiddenClasses` are set aside (`setAside`). */
+const CLASS = "class";
+
+/** The see-through elements' material, in the place of a transparency. */
+const FAINT = -1;
+const FAINT_OPACITY = 0.1;
+/** A see-through part's alpha in its tile's colour table: the tiles' own material draws the ones above a half. */
+const TEXEL_FAINT = 64;
+
 /**
  * OrbitControls turning about a pivot instead of its target: after each update the turn it made is moved onto the
- * pivot (camera and target shifted together), so damping, touch and the angle limits stay OrbitControls' own.
+ * pivot (camera and target shifted together), so touch and the angle limits stay OrbitControls' own.
  */
 class Controls extends OrbitControls {
   /** The point turned about, or null for the target. */
@@ -298,14 +337,6 @@ class Controls extends OrbitControls {
     this.target.add(this.shift);
     return changed;
   }
-
-  /** Drops what is left of a damped turn or pan (before the camera is moved by other means). */
-  halt(): void {
-    // three is pinned to one version; these are OrbitControls' own pending deltas
-    const self = this as unknown as { _sphericalDelta: THREE.Spherical; _panOffset: THREE.Vector3 };
-    self._sphericalDelta.set(0, 0, 0);
-    self._panOffset.set(0, 0, 0);
-  }
 }
 
 /** A camera glide (the view cube's): from one target, direction and distance to another. */
@@ -318,6 +349,17 @@ interface Glide {
 }
 
 const GLIDE_MS = 450;
+
+/** Ease in and out, 0…1. */
+const ease = (s: number) => (s < 0.5 ? 4 * s * s * s : 1 - (-2 * s + 2) ** 3 / 2);
+
+const reducedMotion = () => !!matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+/** How far inside the view a point that is kept in it comes, in pixels. */
+const KEEP_PX = 60;
+
+/** How long the pointer is still before a tool is told what is under it, where the ray is tried on the tiles on disk. */
+const HOVER_REST_MS = 60;
 
 /** The first wait before another try when a new renderer cannot start either (doubled on every failure). */
 const RETRY_MS = 1000;
@@ -343,6 +385,8 @@ const NO_U16 = new Uint16Array(0);
 const _box = new THREE.Box3();
 const _m4 = new THREE.Matrix4();
 const _hit = new THREE.Vector3();
+/** A 32-bit coordinate below this (metres) is good to half a millimetre. */
+const EXACT = 8192;
 
 export class Viewer {
   /** The renderer and its canvas: made anew when the GPU drops the view's context (see `restored`). */
@@ -352,12 +396,27 @@ export class Viewer {
   readonly controls: Controls;
   /** The view cube in the view's top right corner. */
   readonly viewCube: ViewCube;
+  /** The section cut. */
+  readonly section: Section;
+  /** Measuring between two points. */
+  readonly measure: Measure;
   /** Resolves when the renderer is ready (and its backend known). */
   readonly ready: Promise<void>;
   private elements = new Map<number, Element>();
   private chunks: Chunk[] = [];
+  /** Not drawn: the elements hidden, and those set aside, by why they are. */
   private hidden = new Set<number>();
+  private aside = new Map<string, Set<number>>();
+  /** Drawn faint, and not picked. */
+  private faint = new Set<number>();
+  private faintOpacity: number;
   private hiddenClasses: Set<string>;
+  /** The elements known to be of the option's `hiddenClasses`. */
+  readonly ofHiddenClasses = new Set<number>();
+  /** Whether elements of the option's `hiddenClasses` are set aside as they arrive. */
+  asideNew = true;
+  /** Whether elements are see-through as they arrive. */
+  seeThroughNew = false;
   private selected: number[] = [];
   private selectedSet = new Set<number>();
   /** One material per transparency, shared by the merged meshes; and one for the instanced meshes. */
@@ -392,6 +451,12 @@ export class Viewer {
   private frame = 0;
   private disposed = false;
   private resizeObserver: ResizeObserver;
+  /** The view as last laid out: its size, its middle on the page, and the window's width. */
+  private laid: { w: number; h: number; middle: number; window: number } | null = null;
+  /** How far the view's middle is to the right of the picture's, in pixels; and on its way to another. */
+  private shift = 0;
+  private slide: { t0: number; shift: [number, number] } | null = null;
+  private keep: { x: number; y: number } | null = null;
   private forceWebGL: boolean;
   /** How many times the view was drawn anew after the GPU dropped its context. */
   restored = 0;
@@ -399,6 +464,7 @@ export class Viewer {
   private ray = new THREE.Raycaster();
   private touched = new Set<Chunk>();
   private touchedGroups = new Set<InstGroup>();
+  private touchedTiles = new Set<TileMesh>();
   /** Every merged mesh's box together (the zoom's limits scale with it); null until there is a mesh. */
   private bounds: THREE.Box3 | null = null;
   private glide: Glide | null = null;
@@ -414,13 +480,18 @@ export class Viewer {
   };
   /** Presses of the pointer, counted: a pivot found late is used only for the press it was asked for. */
   private press = 0;
+  private tool: ViewTool | null = null;
+  /** The pointer over the canvas with no button down, to tell the tool what is under it. */
+  private hoverAt: { x: number; y: number; t: number } | null = null;
+  private hovering = false;
 
   /** After every frame drawn (benchmarks). */
   onRender: (() => void) | null = null;
   private debug: ViewerDebug | undefined;
   private variant: ViewerVariant;
-  /** A click on the model: the element under the pointer (or null), and whether a modifier key adds to the selection. */
-  onPick: (id: number | null, add: boolean) => void = () => {};
+  /** A click on the model: the element under the pointer (or null), whether a modifier key adds to the selection, and
+   *  where on the page it was (client coordinates). */
+  onPick: (id: number | null, add: boolean, at: { x: number; y: number }) => void = () => {};
   /** After every change of the selection. */
   onSelect: (ids: readonly number[]) => void = () => {};
   /** After every change of visibility. */
@@ -432,6 +503,7 @@ export class Viewer {
   ) {
     this.highlight = new THREE.Color(opts.highlight ?? 0x1f6bff);
     this.hiddenClasses = new Set((opts.hiddenClasses ?? []).map((c) => c.toUpperCase()));
+    this.faintOpacity = opts.seeThroughOpacity ?? FAINT_OPACITY;
     this.forceWebGL = opts.forceWebGL ?? false;
     this.debug = opts.debug;
     this.variant = opts.debug?.variant ?? DEFAULT_VARIANT;
@@ -439,12 +511,31 @@ export class Viewer {
     this.renderer = this.makeRenderer();
     host.appendChild(this.renderer.domElement);
     this.controls = new Controls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true;
+    this.controls.enableDamping = false; // the view stops when the mouse stops
+    this.controls.mouseButtons.MIDDLE = THREE.MOUSE.PAN; // as the right button; the wheel zooms
     this.controls.addEventListener("change", () => this.changed());
     // the wheel is the view's own (cursor-anchored); OrbitControls keeps the pinch. Caught on the host before the canvas.
     host.addEventListener("wheel", this.onWheel, { capture: true, passive: false });
     this.viewCube = new ViewCube(host, (d) => this.viewFrom(d));
     this.viewCube.el.hidden = true;
+    this.section = new Section({
+      host,
+      scene: this.scene,
+      camera: this.camera,
+      caps: this.capModel(),
+      redraw: (moving) => {
+        if (moving) this.movedAt = performance.now();
+        this.changed();
+      },
+      bounds: () => this.bounds,
+    });
+    this.measure = new Measure({
+      host,
+      camera: this.camera,
+      parts: (id) => this.triangles(id),
+      planes: () => this.section.planes,
+      hit: (x, y) => this.hitAt(x, y),
+    });
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f99, 2.2));
     const sun = new THREE.DirectionalLight(0xffffff, 1.6);
     sun.position.set(30, 60, 40);
@@ -458,9 +549,12 @@ export class Viewer {
     const loop = () => {
       if (this.disposed) return;
       if (this.glide) this.glideStep();
-      // damping keeps the camera moving after the pointer is released
+      if (this.slide) this.slideStep();
+      // the controls move the camera as the pointer moves; here the camera follows a glide's target and a pivot's shift
       if (this.controls.update()) this.dirty = true;
       const now = performance.now();
+      this.section.step();
+      if (this.tool) this.hoverStep(now);
       if (this.cameraMoved()) this.movedAt = now;
       const moving = now - this.movedAt < this.culling.settleMs;
       // the camera stopped: once more, with all the detail
@@ -471,6 +565,8 @@ export class Viewer {
         this.drawnMoving = moving;
         this.renderer.render(this.scene, this.camera);
         this.viewCube.orient(this.camera.quaternion);
+        this.section.place();
+        this.measure.place();
         this.onRender?.();
         if (this.unreleased.size || this.unreleasedTiles.size) this.release();
       }
@@ -525,6 +621,7 @@ export class Viewer {
     this.controls.connect(next.domElement);
     for (const c of this.chunks) this.restore(c);
     for (const t of this.tiles) this.reloadTile(t);
+    this.laid = null;
     this.resize();
     // its GPU objects are gone with the context; the meshes' arrays are not three's to free
     r.dispose().catch(() => {});
@@ -540,6 +637,12 @@ export class Viewer {
         setTimeout(() => this.lost(next, String(e)), wait);
       },
     );
+  }
+
+  /** Models came or went: `gone` tells the elements no longer there. */
+  private geometryChanged(gone?: (id: number) => boolean): void {
+    this.section.reset();
+    this.measure.reset(gone);
   }
 
   /** Asks for a frame. */
@@ -594,13 +697,59 @@ export class Viewer {
     this.lastCull = { px: plan.px, triangles: plan.triangles };
   }
 
+  /**
+   * The view's size from its host's. When the page around the view changed (a panel opened next to it) and not the
+   * window, the picture stays where it is on the page: the view is then a window onto it that is off its middle.
+   */
   private resize(): void {
     const w = this.host.clientWidth || 1;
     const h = this.host.clientHeight || 1;
+    const left = this.host.getBoundingClientRect().left;
+    const last = this.laid;
+    const now = { w, h, middle: left + w / 2, window: window.innerWidth };
+    if (last && last.w === w && last.h === h && last.middle === now.middle) return;
+    this.laid = now;
+    if (last && last.window === now.window) {
+      const d = now.middle - last.middle;
+      this.shift += d;
+      if (this.slide) for (const i of [0, 1]) this.slide.shift[i] += d;
+      const at = this.keep;
+      if (at && at.x > left + w) this.slideTo(this.shift + at.x - (left + w - Math.min(KEEP_PX, w / 2)));
+    }
+    this.keep = null;
     this.renderer.setSize(w, h, false);
+    this.lens();
+    // its new size emptied the canvas: drawn before the page is
+    if (this.initialized) this.renderer.render(this.scene, this.camera);
+  }
+
+  /** The projection: the view's shape, and how far it is off the picture's middle. */
+  private lens(): void {
+    const { w, h } = this.laid ?? { w: 1, h: 1 };
     this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    if (this.shift) this.camera.setViewOffset(w, h, this.shift, 0, w, h);
+    else this.camera.clearViewOffset();
     this.changed();
+  }
+
+  /** A point of the page (client coordinates) that the next change of the view's size does not leave out of the view. */
+  keepInView(at: { x: number; y: number }): void {
+    this.keep = at;
+  }
+
+  /** The picture slides sideways (at once where the system asks for reduced motion). */
+  private slideTo(shift: number): void {
+    this.slide = { t0: performance.now(), shift: [this.shift, shift] };
+    if (reducedMotion()) this.slide.t0 -= GLIDE_MS;
+  }
+
+  private slideStep(): void {
+    const g = this.slide;
+    if (!g) return;
+    const s = Math.min((performance.now() - g.t0) / GLIDE_MS, 1);
+    this.shift = g.shift[0] + (g.shift[1] - g.shift[0]) * ease(s);
+    if (s >= 1) this.slide = null;
+    this.lens();
   }
 
   // ---------- models ----------
@@ -633,6 +782,7 @@ export class Viewer {
       }
       if (run.length) this.addChunk(slot, alpha, run);
     }
+    this.geometryChanged();
     this.changed();
   }
 
@@ -650,12 +800,13 @@ export class Viewer {
     const col = new Uint8Array(verts * 4).fill(255);
     const ind = verts <= MESH_VERTICES ? new Uint16Array(idx) : new Uint32Array(idx);
     const geom = new THREE.BufferGeometry();
-    const mesh = new THREE.Mesh(geom, this.material(alpha));
+    const material = this.material(alpha);
+    const mesh = new THREE.Mesh(geom, material);
     // drawn (so uploaded) at once even where the camera does not look, so its normals and colours can go
     mesh.frustumCulled = false;
-    const chunk: Chunk = { slot, mesh, ind, pos, nor, col, parts: [], ranges: [], orig: null, hidden: 0 };
+    const chunk: Chunk = { slot, mesh, ghost: null, material, ind, pos, nor, col, parts: [], ranges: [] };
     const hl = this.highlightBytes();
-    const hideNow: number[] = [];
+    let hiddenNow = false;
     let v = 0;
     let k = 0;
     for (const m of list) {
@@ -666,8 +817,7 @@ export class Viewer {
       const dz = o[2] - this.base[2];
       const n = m.positions.length / 3;
       const id = slot * ID_STRIDE + m.expressId;
-      let el = this.elements.get(id);
-      if (!el) this.elements.set(id, (el = { parts: [], placed: [], tiles: [], box: new THREE.Box3() }));
+      const el = this.element(id);
       const b = el.box;
       const own: [number, number, number] = [srgb8(m.color[0]), srgb8(m.color[1]), srgb8(m.color[2])];
       // an element added in this batch may already be selected
@@ -701,7 +851,15 @@ export class Viewer {
       const last = chunk.ranges[chunk.ranges.length - 1];
       if (last && last.id === id && last.start + last.count === k / 3) last.count += m.indices.length / 3;
       else chunk.ranges.push({ id, start: k / 3, count: m.indices.length / 3 });
-      if (this.hidden.has(id) || (m.ifcType && this.hiddenClasses.has(m.ifcType.toUpperCase()))) hideNow.push(id);
+      if (m.ifcType && this.hiddenClasses.has(m.ifcType.toUpperCase())) {
+        this.ofHiddenClasses.add(id);
+        if (this.asideNew && !this.isAside(id, CLASS)) {
+          this.asideFor(CLASS).add(id);
+          this.touch(id); // it may have occurrences from an earlier batch
+        }
+      }
+      if (this.gone(id)) hiddenNow = true;
+      if (hiddenNow || this.isFaint(id)) this.touched.add(chunk);
       v += n;
       k += m.indices.length;
     }
@@ -713,19 +871,22 @@ export class Viewer {
     geom.computeBoundingBox();
     this.chunks.push(chunk);
     this.unreleased.add(chunk);
-    this.scene.add(mesh);
+    this.section.group.add(mesh);
     if (geom.boundingBox) (this.bounds ??= new THREE.Box3()).union(geom.boundingBox);
     this.viewCube.el.hidden = false;
-    // an element added in this batch may already be hidden
-    if (hideNow.length) {
-      // an element hidden only now may have occurrences from an earlier batch
-      const fresh = new Set(hideNow.filter((id) => !this.hidden.has(id)));
-      for (const id of hideNow) this.hidden.add(id);
-      for (const id of new Set(hideNow)) this.applyVisible(id, false, chunk);
-      for (const id of fresh) this.placeVisible(id, false);
-      this.updateDrawn();
-      this.onVisibility();
+    // an element added in this batch may already be hidden or see-through
+    this.updateDrawn();
+    if (hiddenNow) this.onVisibility();
+  }
+
+  /** An element by its id, made when it is new. */
+  private element(id: number): Element {
+    let el = this.elements.get(id);
+    if (!el) {
+      this.elements.set(id, (el = { parts: [], placed: [], tiles: [], box: new THREE.Box3() }));
+      if (this.seeThroughNew) this.faint.add(id);
     }
+    return el;
   }
 
   /**
@@ -742,7 +903,7 @@ export class Viewer {
         const a = o.color[3] >= 1 ? 1 : Math.round(o.color[3] * 100) / 100;
         let g = t.groups.get(a);
         if (!g) {
-          t.groups.set(a, (g = { template: t, alpha: a, mesh: null, parts: [], hidden: 0, box: new THREE.Box3() }));
+          t.groups.set(a, (g = { template: t, alpha: a, mesh: null, ghost: null, parts: [], box: new THREE.Box3() }));
           this.groups.add(g);
         }
         const id = slot * ID_STRIDE + o.expressId;
@@ -757,20 +918,17 @@ export class Viewer {
         g.parts.push(p);
         const box = t.box.clone().applyMatrix4(new THREE.Matrix4().fromArray(p.matrix));
         g.box.union(box);
-        let el = this.elements.get(id);
-        if (!el) this.elements.set(id, (el = { parts: [], placed: [], tiles: [], box: new THREE.Box3() }));
+        const el = this.element(id);
         el.placed.push(p);
         el.box.union(box);
-        if (this.hidden.has(id)) {
-          g.hidden++;
-          hiddenNow = true;
-        }
+        if (this.gone(id)) hiddenNow = true;
         touched.add(g);
       }
     }
     for (const g of touched) this.writeGroup(g);
     if (touched.size) this.viewCube.el.hidden = false;
     if (hiddenNow) this.onVisibility();
+    this.geometryChanged();
     this.changed();
   }
 
@@ -798,26 +956,27 @@ export class Viewer {
       index,
       source,
       meshes: [],
+      ghosts: [],
       table,
       texels,
       ids: new Array(n),
       rgb: new Uint8Array(n * 3),
       loaded: true,
+      waiting: false,
       orders: [],
       box: new THREE.Box3(),
     };
-    const hiddenNow = new Set<number>();
+    let hiddenNow = false;
     for (let k = 0; k < n; k++) {
       const p = t.parts[k];
       const id = slot * ID_STRIDE + p.expressId;
       tile.ids[k] = id;
       tile.rgb.set(p.colour.subarray(0, 3), k * 3);
-      let el = this.elements.get(id);
-      if (!el) this.elements.set(id, (el = { parts: [], placed: [], tiles: [], box: new THREE.Box3() }));
+      const el = this.element(id);
       el.tiles.push({ tile, part: k });
       const b = p.bbox;
       el.box.union(_box.set(_hit.set(b[0], b[1], b[2]).add(d), new THREE.Vector3(b[3], b[4], b[5]).add(d)));
-      if (this.hidden.has(id)) hiddenNow.add(id);
+      if (this.gone(id)) hiddenNow = true;
       this.writeTexel(tile, k);
     }
     // the meshes' frame: a vertex's u16 fraction × 65 535 × scale from the tile's origin, in the base's frame
@@ -847,30 +1006,32 @@ export class Viewer {
       // drawn (so uploaded) at once even where the camera does not look, so its arrays can go
       mesh.frustumCulled = false;
       tile.meshes.push(mesh);
-      this.scene.add(mesh);
+      this.section.group.add(mesh);
     }
     this.tiles.push(tile);
     this.unreleasedTiles.add(tile);
     (this.bounds ??= new THREE.Box3()).union(tile.box);
     this.viewCube.el.hidden = false;
-    if (hiddenNow.size) this.onVisibility();
+    this.drawTile(tile);
+    if (hiddenNow) this.onVisibility();
+    this.geometryChanged();
     this.changed();
   }
 
-  /** A tile part's entry in its colour table: the highlight when selected, its own colour otherwise; alpha 0 hidden. */
+  /** A tile part's entry in its colour table: the highlight when selected, its own colour otherwise; its alpha says how. */
   private writeTexel(t: TileMesh, k: number): void {
     const id = t.ids[k];
     const q = k * 4;
     if (this.selectedSet.has(id)) t.texels.set(this.highlightBytes(), q);
     else t.texels.set(t.rgb.subarray(k * 3, k * 3 + 3), q);
-    t.texels[q + 3] = this.hidden.has(id) ? 0 : 255;
+    t.texels[q + 3] = this.gone(id) ? 0 : this.isFaint(id) ? TEXEL_FAINT : 255;
     t.table.needsUpdate = true;
   }
 
   /**
    * The material of a transparency for tiles: a vertex's position is its u16 fraction (the mesh's matrix scales and
    * places it), its colour its part's entry in the tile's table (each mesh's own texture); a part whose entry's alpha
-   * is 0 is hidden, its vertices all at one point.
+   * is not the material's (hidden, or the see-through and the others in each other's) has its vertices at one point.
    */
   private tileMaterial(alpha: number): THREE.NodeMaterial {
     const known = this.tileMaterials.get(alpha);
@@ -878,8 +1039,7 @@ export class Viewer {
     // benchmark variants only (see debug.ts): the classic renderer has no node materials, so it draws no tiles
     if (this.variant.renderer === "classic")
       console.warn("open-model-viewer: the classic renderer (a benchmark variant) does not draw geometry tiles");
-    const transparent = alpha < 1;
-    const look = { transparent, opacity: alpha, side: THREE.DoubleSide, depthWrite: !transparent };
+    const look = this.look(alpha);
     const mat =
       this.variant.material === "lambert"
         ? new THREE.MeshLambertNodeMaterial(look)
@@ -891,7 +1051,9 @@ export class Viewer {
     const entry = texture(placeholder).load(ivec2(slot.mod(TABLE_WIDTH), slot.div(TABLE_WIDTH)));
     // each tile's mesh draws with its own table
     entry.onObjectUpdate(({ object }) => object?.userData.table as THREE.DataTexture);
-    mat.positionNode = select(entry.a.greaterThan(0.5), p.xyz, vec3(0)) as unknown as THREE.Node<"vec3">;
+    const solid = entry.a.greaterThan(0.5);
+    const drawn = alpha === FAINT ? entry.a.greaterThan(0.1).and(solid.not()) : solid;
+    mat.positionNode = select(drawn, p.xyz, vec3(0)) as unknown as THREE.Node<"vec3">;
     const linear = varying(sRGBTransferEOTF(entry.rgb), "v_tileColour");
     mat.colorNode = linear as unknown as THREE.Node<"vec3">;
     this.tileMaterials.set(alpha, mat);
@@ -901,7 +1063,8 @@ export class Viewer {
   /** The GPU dropped the view: a tile's arrays are read again (it is not drawn until they are back). */
   private reloadTile(t: TileMesh): void {
     if (t.loaded) return; // not released yet: the arrays are still here
-    for (const m of t.meshes) m.visible = false;
+    t.waiting = true;
+    this.drawTile(t);
     t.table.needsUpdate = true;
     t.source.load(t.index).then(
       (buffer) => {
@@ -921,10 +1084,11 @@ export class Viewer {
           const index = geom.index as THREE.BufferAttribute;
           index.array = g.indices;
           index.needsUpdate = true;
-          m.frustumCulled = false;
-          m.visible = true;
         });
+        for (const m of [...t.meshes, ...t.ghosts]) m.frustumCulled = false;
         t.loaded = true;
+        t.waiting = false;
+        this.drawTile(t);
         this.unreleasedTiles.add(t);
         this.changed();
       },
@@ -998,24 +1162,26 @@ export class Viewer {
       const next = new THREE.InstancedMesh(g.template.geom, this.instMaterial(g.alpha), cap);
       next.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
       if (mesh) this.dropMesh(mesh);
-      this.scene.add(next);
+      this.dropGhost(g);
+      this.section.group.add(next);
       g.mesh = mesh = next;
     }
-    for (const p of g.parts) this.writeInstance(p);
-    mesh.count = n;
-    mesh.boundingBox = g.box.clone();
-    mesh.boundingSphere = g.box.getBoundingSphere(new THREE.Sphere());
-    mesh.visible = g.hidden < n;
+    this.drawGroup(g);
     (this.bounds ??= new THREE.Box3()).union(g.box);
   }
 
   /** An occurrence's matrix and colour as visibility and the selection say (the GPU's copy follows on the next frame). */
   private writeInstance(p: InstPart): void {
-    const mesh = p.group.mesh;
+    const { mesh, ghost } = p.group;
     if (!mesh) return;
-    const m = mesh.instanceMatrix.array as Float32Array;
-    m.set(this.hidden.has(p.id) ? COLLAPSED : p.matrix, p.index * 16);
+    const gone = this.gone(p.id);
+    const faint = this.isFaint(p.id);
+    (mesh.instanceMatrix.array as Float32Array).set(gone || faint ? COLLAPSED : p.matrix, p.index * 16);
     mesh.instanceMatrix.needsUpdate = true;
+    if (ghost) {
+      (ghost.instanceMatrix.array as Float32Array).set(gone || !faint ? COLLAPSED : p.matrix, p.index * 16);
+      ghost.instanceMatrix.needsUpdate = true;
+    }
     const c = mesh.instanceColor;
     if (!c) return;
     const h = this.highlight;
@@ -1029,18 +1195,44 @@ export class Viewer {
 
   /** Takes an instanced mesh out of the scene and frees its GPU buffers (its geometry is the template's). */
   private dropMesh(mesh: THREE.InstancedMesh): void {
-    this.scene.remove(mesh);
+    this.section.group.remove(mesh);
     mesh.instanceMatrix.dispose();
     mesh.instanceColor?.dispose();
     mesh.dispose();
+  }
+
+  /** Takes a group's see-through twin away (its colours are the group's own mesh's: they stay). */
+  private dropGhost(g: InstGroup): void {
+    if (!g.ghost) return;
+    g.ghost.instanceColor = null;
+    this.dropMesh(g.ghost);
+    g.ghost = null;
+  }
+
+  /**
+   * How a transparency is drawn. FAINT: blended over what is behind it, solid elements too (drawn after them, else the
+   * slider would change the faint ones against the background only); both faces in one pass, as the solid ones.
+   */
+  private look(alpha: number) {
+    if (alpha === FAINT)
+      return {
+        transparent: true,
+        forceSinglePass: true,
+        opacity: this.faintOpacity,
+        blending: THREE.CustomBlending,
+        blendSrcAlpha: THREE.OneFactor,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      };
+    const transparent = alpha < 1;
+    return { transparent, opacity: alpha, side: THREE.DoubleSide, depthWrite: !transparent };
   }
 
   /** The material of a transparency for instanced meshes: the occurrence's colour (linear) is the instance colour. */
   private instMaterial(alpha: number): THREE.Material {
     const known = this.instMaterials.get(alpha);
     if (known) return known;
-    const transparent = alpha < 1;
-    const look = { transparent, opacity: alpha, side: THREE.DoubleSide, depthWrite: !transparent };
+    const look = this.look(alpha);
     const standard = { ...look, roughness: 0.85, metalness: 0 };
     // benchmark variants only (see debug.ts): the classic renderer has no node materials
     const classic = this.variant.renderer === "classic";
@@ -1060,8 +1252,7 @@ export class Viewer {
   private material(alpha: number): THREE.Material {
     const known = this.materials.get(alpha);
     if (known) return known;
-    const transparent = alpha < 1;
-    const look = { transparent, opacity: alpha, side: THREE.DoubleSide, depthWrite: !transparent };
+    const look = this.look(alpha);
     const lambert = this.variant.material === "lambert";
     if (this.variant.renderer === "classic") {
       // benchmark only: the classic renderer has no node materials, so the colours are not decoded from sRGB here
@@ -1098,6 +1289,7 @@ export class Viewer {
       c.nor = null;
       c.col = null;
       c.mesh.frustumCulled = true;
+      if (c.ghost) c.ghost.frustumCulled = true;
       this.unreleased.delete(c);
     }
     for (const t of this.unreleasedTiles) {
@@ -1111,8 +1303,8 @@ export class Viewer {
         (m.geometry.getAttribute("position") as THREE.BufferAttribute).array = NO_U16;
         (m.geometry.getAttribute("normal") as THREE.BufferAttribute).array = NO_NORMALS;
         (m.geometry.index as THREE.BufferAttribute).array = NO_U16;
-        m.frustumCulled = true;
       }
+      for (const m of [...t.meshes, ...t.ghosts]) m.frustumCulled = true;
       t.loaded = false;
       this.unreleasedTiles.delete(t);
     }
@@ -1123,7 +1315,7 @@ export class Viewer {
     if (c.col) return; // not released yet: the arrays are still here
     const g = c.mesh.geometry;
     const verts = c.pos.length / 3;
-    c.nor = vertexNormals(c.pos, c.orig ?? c.ind, verts);
+    c.nor = vertexNormals(c.pos, c.ind, verts);
     c.col = new Uint8Array(verts * 4);
     c.col.set(this.colours(c, 0, verts));
     const nor = g.getAttribute("normal") as THREE.BufferAttribute;
@@ -1133,6 +1325,7 @@ export class Viewer {
     nor.needsUpdate = true;
     col.needsUpdate = true;
     c.mesh.frustumCulled = false;
+    if (c.ghost) c.ghost.frustumCulled = false;
     this.unreleased.add(c);
   }
 
@@ -1211,6 +1404,7 @@ export class Viewer {
       }
     }
     for (const [c, [from, to]] of spans) this.paintRange(c, from, to);
+    this.section.refresh();
   }
 
   /** Removes a model (its slot). */
@@ -1221,7 +1415,8 @@ export class Viewer {
         keep.push(c);
         continue;
       }
-      this.scene.remove(c.mesh);
+      this.section.group.remove(c.mesh);
+      if (c.ghost) this.section.group.remove(c.ghost);
       c.mesh.geometry.dispose();
       this.unreleased.delete(c);
     }
@@ -1229,9 +1424,10 @@ export class Viewer {
     this.tiles = this.tiles.filter((t) => {
       if (t.slot !== slot) return true;
       for (const m of t.meshes) {
-        this.scene.remove(m);
+        this.section.group.remove(m);
         m.geometry.dispose();
       }
+      for (const m of t.ghosts) this.section.group.remove(m);
       t.table.dispose();
       this.unreleasedTiles.delete(t);
       return false;
@@ -1243,6 +1439,7 @@ export class Viewer {
         if (t.slot !== slot) continue;
         for (const g of t.groups.values()) {
           if (g.mesh) this.dropMesh(g.mesh);
+          this.dropGhost(g);
           this.groups.delete(g);
         }
         t.geom.dispose();
@@ -1265,7 +1462,8 @@ export class Viewer {
     this.controls.pivot = null;
     const inSlot = (id: number) => Math.floor(id / ID_STRIDE) === slot;
     for (const id of [...this.elements.keys()]) if (inSlot(id)) this.elements.delete(id);
-    for (const id of [...this.hidden]) if (inSlot(id)) this.hidden.delete(id);
+    for (const set of [this.hidden, ...this.aside.values(), this.faint, this.ofHiddenClasses])
+      for (const id of [...set]) if (inSlot(id)) set.delete(id);
     if (this.selected.some(inSlot)) {
       this.selected = this.selected.filter((id) => !inSlot(id));
       this.selectedSet = new Set(this.selected);
@@ -1273,6 +1471,7 @@ export class Viewer {
     }
     if (!this.chunks.length && !this.groups.size && !this.tiles.length) this.base = null;
     this.onVisibility();
+    this.geometryChanged(inSlot);
     this.changed();
   }
 
@@ -1283,7 +1482,7 @@ export class Viewer {
     for (const t of this.tiles) slots.add(t.slot);
     for (const slot of slots) this.removeModel(slot);
     this.elements.clear();
-    this.hidden.clear();
+    for (const set of [this.hidden, ...this.aside.values(), this.faint, this.ofHiddenClasses]) set.clear();
     this.selected = [];
     this.selectedSet.clear();
     this.base = null;
@@ -1296,6 +1495,8 @@ export class Viewer {
     this.resizeObserver.disconnect();
     this.host.removeEventListener("wheel", this.onWheel, { capture: true });
     this.viewCube.dispose();
+    this.section.dispose();
+    this.measure.dispose();
     this.controls.dispose();
     void this.clear();
     for (const m of this.materials.values()) m.dispose();
@@ -1309,9 +1510,13 @@ export class Viewer {
 
   /** The camera to every visible element, or to the given elements, seen from the south-east and above. */
   async fit(ids?: readonly number[]): Promise<void> {
+    this.resize(); // a panel that opened with the same click
     const f = this.framing(ids);
     if (!f) return;
     this.stopCamera();
+    this.slide = null;
+    this.shift = 0;
+    this.lens();
     this.camera.position.copy(f.center).addScaledVector(new THREE.Vector3(0.6, 0.7, 0.9).normalize(), f.dist);
     this.controls.target.copy(f.center);
     this.controls.update();
@@ -1326,6 +1531,7 @@ export class Viewer {
     const f = this.framing();
     if (!f) return;
     this.stopCamera();
+    this.slideTo(0);
     const t = this.controls.target;
     const from = new THREE.Vector3().subVectors(this.camera.position, t);
     const d0 = from.length();
@@ -1338,7 +1544,7 @@ export class Viewer {
       turn: new THREE.Quaternion().setFromUnitVectors(from, to),
       dist: [d0 || f.dist, f.dist],
     };
-    if (matchMedia?.("(prefers-reduced-motion: reduce)").matches) this.glide.t0 -= GLIDE_MS;
+    if (reducedMotion()) this.glide.t0 -= GLIDE_MS;
     this.changed();
   }
 
@@ -1347,7 +1553,7 @@ export class Viewer {
     const g = this.glide;
     if (!g) return;
     const s = Math.min((performance.now() - g.t0) / GLIDE_MS, 1);
-    const e = s < 0.5 ? 4 * s * s * s : 1 - (-2 * s + 2) ** 3 / 2; // ease in and out
+    const e = ease(s);
     const turn = new THREE.Quaternion().slerp(g.turn, e);
     const dist = g.dist[0] * (g.dist[1] / g.dist[0]) ** e;
     this.controls.target.lerpVectors(g.target[0], g.target[1], e);
@@ -1356,11 +1562,10 @@ export class Viewer {
     this.dirty = true;
   }
 
-  /** Ends a glide and what is left of a damped turn, and the pivot: the camera is about to be set. */
+  /** Ends a glide and lets the pivot go: the camera is about to be set. */
   private stopCamera(): void {
     this.glide = null;
     this.controls.pivot = null;
-    this.controls.halt();
   }
 
   /** Where the camera looks at the visible (or the given) elements from, and how far: and the clip planes for it. */
@@ -1368,11 +1573,14 @@ export class Viewer {
     const box = new THREE.Box3();
     if (ids) {
       for (const id of ids) {
-        const e = this.elements.get(id);
-        if (e) box.union(e.box);
+        const kept = this.keptBox(id);
+        if (kept) box.union(kept);
       }
     } else {
-      for (const [id, e] of this.elements) if (!this.hidden.has(id)) box.union(e.box);
+      for (const id of this.elements.keys()) {
+        const kept = this.gone(id) ? null : this.keptBox(id);
+        if (kept) box.union(kept);
+      }
     }
     if (box.isEmpty()) return null;
     const center = box.getCenter(new THREE.Vector3());
@@ -1384,6 +1592,12 @@ export class Viewer {
     this.camera.far = dist * 50;
     this.camera.updateProjectionMatrix();
     return { center, dist };
+  }
+
+  /** What the section leaves of an element's box; null: nothing. */
+  private keptBox(id: number): THREE.Box3 | null {
+    const e = this.elements.get(id);
+    return e ? this.section.kept(e.box) : null;
   }
 
   /** The view cube's words in the interface's language. */
@@ -1398,12 +1612,13 @@ export class Viewer {
    */
   private onWheel = (e: WheelEvent) => {
     const el = this.renderer.domElement;
-    if (e.target !== el) return;
+    if (e.target !== el && !this.section.owns(e.target)) return;
     e.preventDefault();
     e.stopPropagation(); // OrbitControls' own wheel zoom stays out
     const r = el.getBoundingClientRect();
     const px = wheelPixels(e, r.height);
     if (!px || !r.width) return;
+    if (this.section.wheel(e, r.height)) return;
     this.glide = null;
     const cam = this.camera.position;
     const target = this.controls.target;
@@ -1501,76 +1716,207 @@ export class Viewer {
   }
 
   isVisible(id: number): boolean {
-    return !this.hidden.has(id);
+    return !this.gone(id);
+  }
+
+  /** Not drawn: hidden or set aside. */
+  private gone(id: number): boolean {
+    return this.hidden.has(id) || this.isAside(id);
   }
 
   /** How many elements with geometry are visible (of every model in the view). */
   get visibleCount(): number {
-    return this.elements.size - this.hidden.size;
+    return this.elements.size - this.asideIds().size - this.hiddenCount;
   }
 
-  /** How many elements with geometry are hidden. */
+  /** How many elements with geometry are hidden; those set aside do not count. */
   get hiddenCount(): number {
-    return this.hidden.size;
+    let n = 0;
+    for (const id of this.hidden) if (!this.isAside(id)) n++;
+    return n;
   }
 
   async setVisible(ids: Iterable<number>, on: boolean): Promise<void> {
-    let changed = false;
-    for (const id of ids) {
-      if (!this.elements.has(id) || this.hidden.has(id) !== on) continue;
-      changed = true;
-      if (on) this.hidden.delete(id);
-      else this.hidden.add(id);
-      this.applyVisible(id, on);
+    this.mark(this.hidden, ids, !on);
+  }
+
+  /**
+   * Sets elements aside, or takes them back: not drawn, yet not among the hidden (`hiddenCount`), and `setVisible` does
+   * not bring them back. What hides them otherwise stays as it was: `why` keeps apart what sets elements aside, and an
+   * element is back when nothing does. "class": the option's `hiddenClasses`.
+   */
+  setAside(ids: Iterable<number>, on: boolean, why: string = CLASS): void {
+    this.mark(this.asideFor(why), ids, on);
+  }
+
+  /** Whether an element is set aside: for this reason, or for any. */
+  isAside(id: number, why?: string): boolean {
+    if (why != null) return !!this.aside.get(why)?.has(id);
+    for (const set of this.aside.values()) if (set.has(id)) return true;
+    return false;
+  }
+
+  private asideFor(why: string): Set<number> {
+    let set = this.aside.get(why);
+    if (!set) this.aside.set(why, (set = new Set()));
+    return set;
+  }
+
+  /** Every element set aside. */
+  private asideIds(): ReadonlySet<number> {
+    const sets = [...this.aside.values()].filter((s) => s.size);
+    return sets.length === 1 ? sets[0] : new Set(sets.flatMap((s) => [...s]));
+  }
+
+  /** Draws elements faint, or solid again. The ray passes faint ones: they are not picked, turned about or zoomed to. */
+  setSeeThrough(ids: Iterable<number>, on: boolean): void {
+    this.mark(this.faint, ids, on);
+  }
+
+  /** How opaque the see-through elements are, 0–1: of their materials only, so it costs a frame. At 1 they are solid. */
+  setSeeThroughOpacity(opacity: number): void {
+    const turned = opacity >= 1 !== this.faintOpacity >= 1;
+    this.faintOpacity = opacity;
+    if (turned) {
+      for (const id of this.faint) this.touch(id);
+      this.updateDrawn();
+      this.section.refresh();
     }
-    if (!changed) return;
-    this.updateDrawn();
-    this.onVisibility();
+    for (const of of [this.materials, this.instMaterials, this.tileMaterials]) {
+      const mat = of.get(FAINT);
+      if (mat) mat.opacity = opacity;
+    }
     this.changed();
   }
 
-  /** Collapses an element's triangles (hidden) or puts them back. */
-  private applyVisible(id: number, on: boolean, only?: Chunk): void {
+  /** Whether an element is drawn faint and the ray passes it: see-through, unless those are fully opaque. */
+  private isFaint(id: number): boolean {
+    return this.faintOpacity < 1 && this.faint.has(id);
+  }
+
+  isSeeThrough(id: number): boolean {
+    return this.faint.has(id);
+  }
+
+  /** Puts elements in a set or takes them out, and draws what changed. */
+  private mark(set: Set<number>, ids: Iterable<number>, on: boolean): void {
+    let changed = false;
+    for (const id of ids) {
+      if (!this.elements.has(id) || set.has(id) === on) continue;
+      changed = true;
+      if (on) set.add(id);
+      else set.delete(id);
+      this.touch(id);
+    }
+    if (!changed) return;
+    this.updateDrawn();
+    this.section.refresh();
+    if (set !== this.faint) this.onVisibility();
+    this.changed();
+  }
+
+  /** How an element is drawn changed: its meshes are drawn anew by `updateDrawn`. */
+  private touch(id: number): void {
     const e = this.elements.get(id);
-    if (!e) return;
-    if (!only) this.placeVisible(id, on);
-    for (const p of e.parts) {
-      const c = p.chunk;
-      if (only && c !== only) continue;
-      const attr = c.mesh.geometry.index as THREE.BufferAttribute;
-      const a = attr.array as Uint16Array | Uint32Array;
-      if (on) {
-        if (!c.orig) continue;
-        a.set(c.orig.subarray(p.i0, p.i0 + p.in), p.i0);
-        c.hidden--;
-        if (!c.hidden) c.orig = null; // nothing hidden here any more: the copy is dropped
-      } else {
-        c.orig ??= a.slice();
-        a.fill(p.v0, p.i0, p.i0 + p.in);
-        c.hidden++;
-      }
-      attr.needsUpdate = true;
-      this.touched.add(c);
+    for (const p of e?.parts ?? []) this.touched.add(p.chunk);
+    for (const p of e?.placed ?? []) this.touchedGroups.add(p.group);
+    for (const r of e?.tiles ?? []) {
+      this.writeTexel(r.tile, r.part);
+      this.touchedTiles.add(r.tile);
     }
   }
 
-  /** Collapses an element's occurrences and tile parts (hidden) or puts them back. */
-  private placeVisible(id: number, on: boolean): void {
-    const e = this.elements.get(id);
-    for (const p of e?.placed ?? []) {
-      p.group.hidden += on ? -1 : 1;
-      this.writeInstance(p);
-      this.touchedGroups.add(p.group);
-    }
-    for (const r of e?.tiles ?? []) this.writeTexel(r.tile, r.part);
-  }
-
-  /** A merged mesh whose every element is hidden is not drawn (nor picked) at all. */
   private updateDrawn(): void {
-    for (const c of this.touched) c.mesh.visible = !c.hidden || c.ranges.some((r) => !this.hidden.has(r.id));
+    for (const c of this.touched) this.drawChunk(c);
     this.touched.clear();
-    for (const g of this.touchedGroups) if (g.mesh) g.mesh.visible = g.hidden < g.parts.length;
+    for (const g of this.touchedGroups) this.drawGroup(g);
     this.touchedGroups.clear();
+    for (const t of this.touchedTiles) this.drawTile(t);
+    this.touchedTiles.clear();
+  }
+
+  /** What a merged mesh draws, and its twin of the see-through elements (drawn.ts); one with nothing to draw is left out. */
+  private drawChunk(c: Chunk): void {
+    const geom = c.mesh.geometry;
+    const attr = geom.index as THREE.BufferAttribute;
+    const copy = attr.array === c.ind ? null : (attr.array as Chunk["ind"]);
+    const how = (id: number) => (this.gone(id) ? null : this.isFaint(id) ? "faint" : "solid");
+    const { index, solid, faint } = drawn(c.ind, c.parts, how, copy);
+    if (copy || index !== c.ind) attr.needsUpdate = true;
+    attr.array = index;
+    geom.setDrawRange(0, solid + faint);
+    const mixed = solid > 0 && faint > 0;
+    if (faint && !c.ghost) {
+      c.ghost = new THREE.Mesh(geom, this.material(FAINT));
+      c.ghost.frustumCulled = c.mesh.frustumCulled;
+      this.section.group.add(c.ghost);
+    } else if (!faint && c.ghost) {
+      this.section.group.remove(c.ghost);
+      c.ghost = null;
+    }
+    // mixed: the geometry has two groups, and each of the two meshes a material for its own only (three skips the other)
+    geom.clearGroups();
+    if (mixed) {
+      geom.addGroup(0, solid, 0);
+      geom.addGroup(solid, faint, 1);
+    }
+    c.mesh.material = mixed ? [c.material] : c.material;
+    if (c.ghost)
+      c.ghost.material = mixed ? ([undefined, this.material(FAINT)] as THREE.Material[]) : this.material(FAINT);
+    c.mesh.visible = solid > 0;
+  }
+
+  /** What an instanced mesh draws, and its twin of the see-through occurrences; one with nothing to draw is left out. */
+  private drawGroup(g: InstGroup): void {
+    const mesh = g.mesh;
+    if (!mesh) return;
+    let solid = 0;
+    let faint = 0;
+    for (const p of g.parts) {
+      if (this.gone(p.id)) continue;
+      if (this.isFaint(p.id)) faint++;
+      else solid++;
+    }
+    if (!faint) this.dropGhost(g);
+    else if (!g.ghost) {
+      g.ghost = new THREE.InstancedMesh(g.template.geom, this.instMaterial(FAINT), mesh.instanceMatrix.count);
+      g.ghost.instanceColor = mesh.instanceColor;
+      this.section.group.add(g.ghost);
+    }
+    for (const p of g.parts) this.writeInstance(p);
+    for (const m of [mesh, g.ghost]) {
+      if (!m) continue;
+      m.count = g.parts.length;
+      m.boundingBox = g.box.clone();
+      m.boundingSphere = g.box.getBoundingSphere(new THREE.Sphere());
+    }
+    mesh.visible = solid > 0;
+  }
+
+  /** Which of a tile's meshes are drawn: its colour table tells the parts of each (`writeTexel`). */
+  private drawTile(t: TileMesh): void {
+    let solid = false;
+    let faint = false;
+    for (const id of t.ids) {
+      if (this.gone(id)) continue;
+      if (this.isFaint(id)) faint = true;
+      else solid = true;
+    }
+    if (!faint) {
+      for (const m of t.ghosts) this.section.group.remove(m);
+      t.ghosts = [];
+    } else if (!t.ghosts.length)
+      t.ghosts = t.meshes.map((m) => {
+        const ghost = new THREE.Mesh(m.geometry, this.tileMaterial(FAINT));
+        ghost.position.copy(m.position);
+        ghost.scale.copy(m.scale);
+        ghost.userData.table = t.table;
+        ghost.frustumCulled = m.frustumCulled;
+        this.section.group.add(ghost);
+        return ghost;
+      });
+    for (const m of t.meshes) m.visible = !t.waiting && (solid || !faint);
+    for (const m of t.ghosts) m.visible = !t.waiting;
   }
 
   // ---------- picking ----------
@@ -1582,7 +1928,8 @@ export class Viewer {
     let down: { x: number; y: number } | null = null;
     el.addEventListener("pointerdown", (e) => {
       if (!onCanvas(e)) return;
-      down = { x: e.clientX, y: e.clientY };
+      // only the left button (a finger, a pen) picks: the others pan, a second finger pinches
+      down = e.button === 0 && e.isPrimary ? { x: e.clientX, y: e.clientY } : null;
       this.glide = null;
       if (!e.isPrimary) return; // a second finger pinches or pans: the first one's pivot stays
       // the turn's pivot: the model under the pointer; nothing there, the view's centre as before
@@ -1607,9 +1954,43 @@ export class Viewer {
     });
     el.addEventListener("pointerup", (e) => {
       // a drag turns the camera; only a click picks
-      if (!onCanvas(e) || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+      if (!onCanvas(e) || e.button !== 0 || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+      const tool = this.tool;
+      if (tool) return void this.hitAt(e.clientX, e.clientY).then((hit) => tool === this.tool && tool.click(hit));
       const add = e.ctrlKey || e.metaKey || e.shiftKey;
-      void this.pickAt(e.clientX, e.clientY).then((id) => this.onPick(id, add));
+      void this.pickAt(e.clientX, e.clientY).then((id) => this.onPick(id, add, { x: e.clientX, y: e.clientY }));
+    });
+    const over = (e: PointerEvent) => {
+      const on = this.tool && !e.buttons && e.pointerType !== "touch" && onCanvas(e) && e.type === "pointermove";
+      this.hoverAt = on ? { x: e.clientX, y: e.clientY, t: performance.now() } : null;
+      if (!on) this.tool?.hover(null);
+    };
+    for (const type of ["pointermove", "pointerdown", "pointerleave"] as const) el.addEventListener(type, over);
+    // Windows: a middle press would start the browser's autoscroll
+    el.addEventListener("mousedown", (e) => {
+      if (e.button === 1) e.preventDefault();
+    });
+  }
+
+  /** A tool takes the clicks, or (null) they select again. */
+  setTool(tool: ViewTool | null): void {
+    this.tool?.hover(null);
+    this.tool = tool;
+    this.hoverAt = null;
+    this.host.toggleAttribute("data-tool", tool != null);
+  }
+
+  /** Tells the tool what is under the pointer: at most once a frame, with geometry tiles once the pointer rests. */
+  private hoverStep(now: number): void {
+    const at = this.hoverAt;
+    const tool = this.tool;
+    if (!at || !tool || this.hovering || (this.tiles.length && now - at.t < HOVER_REST_MS)) return;
+    this.hoverAt = null;
+    this.hovering = true;
+    const press = this.press;
+    void this.hitAt(at.x, at.y).then((hit) => {
+      this.hovering = false;
+      if (tool === this.tool && press === this.press) tool.hover(hit);
     });
   }
 
@@ -1620,6 +2001,7 @@ export class Viewer {
 
   /** The ray through a point of the page from the camera; false when the view has no size. */
   private castRay(clientX: number, clientY: number): boolean {
+    this.resize(); // a panel may have closed since the last frame: the picture of the view's new size, not the old one's
     const r = this.renderer.domElement.getBoundingClientRect();
     if (!r.width || !r.height) return false;
     const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
@@ -1628,10 +2010,19 @@ export class Viewer {
     return true;
   }
 
+  /** What the ray passes: elements not drawn, and see-through ones. */
+  private passed(id: number): boolean {
+    return this.gone(id) || this.isFaint(id);
+  }
+
   /** The visible element under a point of the page of the merged and instanced meshes (tiles left out); null for none. */
   private hitNow(clientX: number, clientY: number): RayHit | null {
     if (!this.elements.size || !this.castRay(clientX, clientY)) return null;
-    return raycastElements(this.ray.ray, this.elements, (id) => this.hidden.has(id), this.camera.near);
+    const ray = this.ray.ray;
+    const span = this.section.span(ray, this.camera.near);
+    if (!span) return null;
+    const { near, far } = span;
+    return this.section.capHit(ray, span) ?? raycastElements(ray, this.elements, (id) => this.passed(id), near, far);
   }
 
   /**
@@ -1643,12 +2034,14 @@ export class Viewer {
     let best = this.hitNow(clientX, clientY);
     if (!this.tiles.length || !this.elements.size) return best;
     const ray = this.ray.ray.clone();
-    const near = this.camera.near;
+    const span = this.section.span(ray, this.camera.near);
+    if (!span) return null;
+    const { near, far } = span;
     const bySlot = new Map<number, { d: number; id: number; parts: [number, number][] }[]>();
     for (const [id, e] of this.elements) {
-      if (!e.tiles.length || this.hidden.has(id) || !ray.intersectBox(e.box, _hit)) continue;
+      if (!e.tiles.length || this.passed(id) || !ray.intersectBox(e.box, _hit)) continue;
       const d = _hit.distanceTo(ray.origin);
-      if (best && d > best.distance) continue;
+      if (d > Math.min(best?.distance ?? far, far)) continue;
       const slot = Math.floor(id / ID_STRIDE);
       let list = bySlot.get(slot);
       if (!list) bySlot.set(slot, (list = []));
@@ -1670,25 +2063,142 @@ export class Viewer {
           console.warn(`open-model-viewer: the pick failed (${e})`);
           return null;
         });
-        return hit ? { id: list[hit.candidate].id, distance: hit.distance } : null;
+        return hit ? { ...hit, id: list[hit.candidate].id } : null;
       }),
     );
     for (const a of answers) {
       // a model removed or an element hidden meanwhile is not hit
-      if (!a || !this.elements.has(a.id) || this.hidden.has(a.id)) continue;
-      if (!best || a.distance < best.distance)
-        best = { id: a.id, distance: a.distance, point: ray.at(a.distance, new THREE.Vector3()) };
+      if (!a || !this.elements.has(a.id) || this.passed(a.id)) continue;
+      if (a.distance > far || (best && a.distance >= best.distance)) continue;
+      const normal = new THREE.Vector3(...a.normal);
+      if (normal.dot(ray.direction) > 0) normal.negate();
+      best = { id: a.id, distance: a.distance, point: ray.at(a.distance, new THREE.Vector3()), normal };
     }
     return best;
   }
 
-  /** Where an element is on the page (client coordinates of its box's centre), or null: for tests and tools. */
-  screenPoint(id: number): { x: number; y: number } | null {
-    const e = this.elements.get(id);
-    if (!e) return null;
-    const p = e.box.getCenter(new THREE.Vector3()).project(this.camera);
+  /** Where an element, or several, is on the page (client coordinates of their box's centre); null: not in front. */
+  screenPoint(ids: number | readonly number[]): { x: number; y: number } | null {
+    const box = new THREE.Box3();
+    for (const id of typeof ids === "number" ? [ids] : ids) {
+      const e = this.elements.get(id);
+      if (e) box.union(e.box);
+    }
+    if (box.isEmpty()) return null;
+    this.resize(); // as in castRay
+    const p = box.getCenter(new THREE.Vector3()).project(this.camera);
+    if (p.z > 1) return null;
     const r = this.renderer.domElement.getBoundingClientRect();
     return { x: r.left + ((p.x + 1) / 2) * r.width, y: r.top + ((1 - p.y) / 2) * r.height };
+  }
+
+  // ---------- section ----------
+
+  /** An element's lowest and highest point, in metres from IFC's zero; null: it is not in the view. */
+  heights(id: number): [low: number, high: number] | null {
+    const box = this.elements.get(id)?.box;
+    const y = this.base?.[1] ?? 0;
+    return box ? [box.min.y + y, box.max.y + y] : null;
+  }
+
+  /** The box around an element's geometry in the models' common frame: min x, y, z, max x, y, z in metres. Exact, also
+   *  of an element drawn from a template (its `box` is around the template's box). Null: it is not in the view, or so
+   *  far from the first model that the view's coordinates are no longer good to a millimetre. */
+  boxOf(id: number): number[] | null {
+    const e = this.elements.get(id);
+    if (!e || e.box.isEmpty()) return null;
+    if ([...e.box.min.toArray(), ...e.box.max.toArray()].some((v) => Math.abs(v) >= EXACT)) return null;
+    let box = e.box;
+    if (e.placed.length && !e.tiles.length) {
+      box = new THREE.Box3();
+      for (const { chunk, v0, vn } of e.parts)
+        for (let i = v0 * 3; i < (v0 + vn) * 3; i += 3) box.expandByPoint(_hit.fromArray(chunk.pos, i));
+      for (const { template, matrix } of e.placed) {
+        _m4.fromArray(matrix);
+        for (let i = 0; i < template.pos.length; i += 3)
+          box.expandByPoint(_hit.fromArray(template.pos, i).applyMatrix4(_m4));
+      }
+    }
+    const base = this.base ?? [0, 0, 0];
+    return [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z].map((v, i) => v + base[i % 3]);
+  }
+
+  /** Cuts away what is above a height, in metres from IFC's zero. */
+  cutAbove(height: number): void {
+    this.section.cutAbove(height - (this.base?.[1] ?? 0));
+  }
+
+  /** An element's triangles; those in geometry tiles are read again. */
+  private async triangles(id: number): Promise<CutMesh[]> {
+    const e = this.elements.get(id);
+    const out: CutMesh[] = [];
+    for (const { chunk: c, i0, in: n } of e?.parts ?? [])
+      out.push({ pos: c.pos, stride: 3, ind: c.ind, i0, in: n, matrix: null });
+    for (const { template: t, matrix } of e?.placed ?? [])
+      out.push({ pos: t.pos, stride: 3, ind: t.ind, i0: 0, in: t.ind.length, matrix });
+    for (const t of new Set(e?.tiles.map((r) => r.tile))) {
+      const { groups, parts, scale: s } = decodeTile(await t.source.load(t.index));
+      const { x, y, z } = t.meshes[0].position;
+      const matrix = [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, x, y, z, 1];
+      parts.forEach((p, k) => {
+        const g = groups[p.group];
+        if (t.ids[k] === id) out.push({ pos: g.positions, stride: 4, ind: g.indices, i0: p.i0, in: p.in, matrix });
+      });
+    }
+    return out;
+  }
+
+  /** The models as the cut surfaces need them: solid, opaque elements. */
+  private capModel(): CapModel {
+    const drawn = (id: number) => !this.passed(id);
+    const linear = (c: ArrayLike<number>): [number, number, number] => {
+      const { r, g, b } = new THREE.Color().setRGB(c[0] / 255, c[1] / 255, c[2] / 255, THREE.SRGBColorSpace);
+      return [r, g, b];
+    };
+    return {
+      drawn,
+      crossed: (p) => {
+        const out: number[] = [];
+        for (const [id, e] of this.elements) if (crosses(p, e.box) && drawn(id)) out.push(id);
+        return out;
+      },
+      parts: (id) => {
+        const e = this.elements.get(id);
+        const out: CapPart[] = [];
+        for (const { chunk: c, i0, in: n, rgb } of e?.parts ?? [])
+          if (!c.material.transparent)
+            out.push({ pos: c.pos, stride: 3, ind: c.ind, i0, in: n, matrix: null, rgb: linear(rgb) });
+        for (const { template: t, group, matrix, rgb } of e?.placed ?? [])
+          if (group.alpha >= 1) out.push({ pos: t.pos, stride: 3, ind: t.ind, i0: 0, in: t.ind.length, matrix, rgb });
+        return out;
+      },
+      tiles: (id) => [...new Set(this.elements.get(id)?.tiles.map((r) => r.tile))],
+      load: async (tile, ids) => {
+        const t = tile as TileMesh;
+        const { groups, parts, scale: s } = decodeTile(await t.source.load(t.index));
+        if (!this.tiles.includes(t)) return null; // removed meanwhile
+        const { x, y, z } = t.meshes[0].position;
+        const matrix = [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, x, y, z, 1];
+        const out = new Map<number, CapPart[]>();
+        parts.forEach((p, k) => {
+          const g = groups[p.group];
+          const id = t.ids[k];
+          if (g.alpha < 1 || !ids.has(id)) return;
+          const part = {
+            pos: g.positions,
+            stride: 4,
+            ind: g.indices,
+            i0: p.i0,
+            in: p.in,
+            matrix,
+            rgb: linear(p.colour),
+          };
+          out.set(id, [...(out.get(id) ?? []), part]);
+        });
+        return out;
+      },
+      highlight: (id) => (this.selectedSet.has(id) ? [this.highlight.r, this.highlight.g, this.highlight.b] : null),
+    };
   }
 
   // ---------- measuring (benchmarks) ----------
@@ -1781,7 +2291,7 @@ export class Viewer {
       normals: c.nor,
       colors: c.col,
       indices: c.ind,
-      hidden: c.orig,
+      hidden: c.mesh.geometry.index?.array, // the same array as `ind` while all of the mesh is drawn
     }));
     for (const list of this.templates.values())
       for (const t of list)
@@ -1801,7 +2311,7 @@ export class Viewer {
       held.push({ colors: t.texels });
     }
     for (const g of this.groups) {
-      held.push({ instances: g.mesh?.instanceMatrix.array as Float32Array | undefined });
+      for (const m of [g.mesh, g.ghost]) held.push({ instances: m?.instanceMatrix.array as Float32Array | undefined });
       held.push({ instances: g.mesh?.instanceColor?.array as Float32Array | undefined });
     }
     const jsBytes = chunkBytes(held);

@@ -1,8 +1,9 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 // Reads an IFC model's properties with IFClite's parser into a ModelIndexData: attributes, type, material,
-// classification, systems and groups, coverings, property and quantity sets (own and from the type), the spatial tree.
-// Quantities and measures are converted to metres, m² and m³ by the model's own units. Every set is stored once.
+// classification, systems and groups, layers, coverings, property and quantity sets (own and from the type), the
+// spatial tree.
+// Figures are converted to SI units where the model states their unit. Every set is stored once.
 //
 // IFClite's columnar store indexes every entity by id and type and decodes an entity's attributes on demand
 // (EntityExtractor); attribute names come from IFClite's schema tables. Entity references are plain numbers, typed
@@ -17,10 +18,13 @@ import {
   IfcParser,
   isKnownType,
   normalizeIfcTypeName,
+  parseSourceHeader,
 } from "@ifc-lite/parser";
 import {
   decodeIfc,
   type ElementData,
+  type FileHeader,
+  type GroupData,
   ifcClassName,
   type ModelIndexData,
   type Prop,
@@ -50,7 +54,8 @@ function val(x: Raw): Value {
       return v === "T" ? true : v === "F" ? false : null;
     }
     const v = x[1];
-    return typeof v === "string" && /^\.[A-Z0-9_]+\.$/.test(v) ? v.slice(1, -1) : val(v);
+    if (typeof v !== "string" || TEXT_TYPES.has(x[0])) return val(v);
+    return /^\.[A-Z0-9_]+\.$/.test(v) ? v.slice(1, -1) : val(v);
   }
   return null;
 }
@@ -62,27 +67,124 @@ const ref = (x: Raw): number | null => (typeof x === "number" ? x : null);
 const refs = (x: Raw): number[] => (Array.isArray(x) ? x : []).filter((v): v is number => typeof v === "number");
 const list = (x: Raw): Raw[] => (Array.isArray(x) && !isTyped(x) ? x : []);
 
-const PREFIX: Record<string, number> = { MILLI: 1e-3, CENTI: 1e-2, DECI: 1e-1, KILO: 1e3 };
-type Dim = "len" | "area" | "vol" | null;
-const QTO_UNIT: Record<string, [string, Dim]> = {
-  AreaValue: ["m²", "area"],
-  LengthValue: ["m", "len"],
-  VolumeValue: ["m³", "vol"],
-  CountValue: ["pcs", null],
-  WeightValue: ["kg", null],
-  TimeValue: ["s", null],
+/** SI prefixes as powers of ten. */
+const PREFIX: Record<string, number> = {
+  EXA: 18,
+  PETA: 15,
+  TERA: 12,
+  GIGA: 9,
+  MEGA: 6,
+  KILO: 3,
+  HECTO: 2,
+  DECA: 1,
+  DECI: -1,
+  CENTI: -2,
+  MILLI: -3,
+  MICRO: -6,
+  NANO: -9,
+  PICO: -12,
+  FEMTO: -15,
+  ATTO: -18,
 };
-/** Measures in property sets are in the project's units: converted to m, m², m³ like the quantities. */
-export const MEASURE: Record<string, [string, Dim]> = {
-  IFCLENGTHMEASURE: ["m", "len"],
-  IFCPOSITIVELENGTHMEASURE: ["m", "len"],
-  IFCNONNEGATIVELENGTHMEASURE: ["m", "len"],
-  IFCAREAMEASURE: ["m²", "area"],
-  IFCVOLUMEMEASURE: ["m³", "vol"],
+/** IFC's SI units by name: the unit type it is of, the symbol, the symbol's power (a prefix is raised to it: a mm² is
+ *  10⁻⁶ m²) and what is left of the power of ten (a gram is 10⁻³ kg). */
+const SI_UNITS: Record<string, readonly [type: string, symbol: string, power?: number, base?: number]> = {
+  METRE: ["LENGTHUNIT", "m"],
+  SQUARE_METRE: ["AREAUNIT", "m", 2],
+  CUBIC_METRE: ["VOLUMEUNIT", "m", 3],
+  GRAM: ["MASSUNIT", "kg", 1, -3],
+  SECOND: ["TIMEUNIT", "s"],
+  AMPERE: ["ELECTRICCURRENTUNIT", "A"],
+  KELVIN: ["THERMODYNAMICTEMPERATUREUNIT", "K"],
+  DEGREE_CELSIUS: ["THERMODYNAMICTEMPERATUREUNIT", "°C"],
+  MOLE: ["AMOUNTOFSUBSTANCEUNIT", "mol"],
+  CANDELA: ["LUMINOUSINTENSITYUNIT", "cd"],
+  RADIAN: ["PLANEANGLEUNIT", "rad"],
+  STERADIAN: ["SOLIDANGLEUNIT", "sr"],
+  HERTZ: ["FREQUENCYUNIT", "Hz"],
+  NEWTON: ["FORCEUNIT", "N"],
+  PASCAL: ["PRESSUREUNIT", "Pa"],
+  JOULE: ["ENERGYUNIT", "J"],
+  WATT: ["POWERUNIT", "W"],
+  COULOMB: ["ELECTRICCHARGEUNIT", "C"],
+  VOLT: ["ELECTRICVOLTAGEUNIT", "V"],
+  FARAD: ["ELECTRICCAPACITANCEUNIT", "F"],
+  OHM: ["ELECTRICRESISTANCEUNIT", "Ω"],
+  SIEMENS: ["ELECTRICCONDUCTANCEUNIT", "S"],
+  WEBER: ["MAGNETICFLUXUNIT", "Wb"],
+  TESLA: ["MAGNETICFLUXDENSITYUNIT", "T"],
+  HENRY: ["INDUCTANCEUNIT", "H"],
+  LUMEN: ["LUMINOUSFLUXUNIT", "lm"],
+  LUX: ["ILLUMINANCEUNIT", "lx"],
+  BECQUEREL: ["RADIOACTIVITYUNIT", "Bq"],
+  GRAY: ["ABSORBEDDOSEUNIT", "Gy"],
+  SIEVERT: ["DOSEEQUIVALENTUNIT", "Sv"],
 };
+/** The order of the symbols in a derived unit's label, whatever the order of its elements in the model. */
+const SYMBOLS = "W J N Pa kg mol A V C F Ω S Wb T H cd lm lx Hz Bq Gy Sv m s K rad sr".split(" ");
+/** The unit types whose project unit counts, and their unit. Every other figure needs a unit of its own. */
+const UNIT_TYPES: Record<string, string> = {
+  LENGTHUNIT: "m",
+  AREAUNIT: "m²",
+  VOLUMEUNIT: "m³",
+  MASSUNIT: "kg",
+  TIMEUNIT: "s",
+};
+/** A unit the model states: one of it is `num` / `den` × 10^`exp` of the product of `symbols` to their powers. */
+interface Scale {
+  /** IFC's unit type; of a derived unit "". */
+  type: string;
+  symbols: ReadonlyMap<string, number>;
+  num: number;
+  den: number;
+  exp: number;
+}
+/** The unit of a figure and how to get there. */
+interface Unit {
+  label: string;
+  num: number;
+  den: number;
+  exp: number;
+}
+
+/** The label of symbols to their powers: m³/s, W/(m²·K), 1/s. */
+function unitLabel(symbols: ReadonlyMap<string, number>): string {
+  const part = (sign: number) =>
+    SYMBOLS.flatMap((s) => {
+      const p = (symbols.get(s) ?? 0) * sign;
+      return p > 0 ? [s + (p > 1 ? String(p).replace(/\d/g, (d) => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(d)]) : "")] : [];
+    });
+  const up = part(1);
+  const down = part(-1);
+  if (!down.length) return up.join("·");
+  return `${up.join("·") || "1"}/${down.length > 1 ? `(${down.join("·")})` : down[0]}`;
+}
+/** A quantity's value attribute → its unit type ("" for a count in pcs, null for a bare number). */
+const QTO_TYPE: Record<string, string | null> = {
+  AreaValue: "AREAUNIT",
+  LengthValue: "LENGTHUNIT",
+  VolumeValue: "VOLUMEUNIT",
+  CountValue: "",
+  WeightValue: "MASSUNIT",
+  TimeValue: "TIMEUNIT",
+  NumberValue: null,
+};
+/** The measure types converted like the quantities → their unit type. */
+export const MEASURE: Record<string, string> = {
+  IFCLENGTHMEASURE: "LENGTHUNIT",
+  IFCPOSITIVELENGTHMEASURE: "LENGTHUNIT",
+  IFCNONNEGATIVELENGTHMEASURE: "LENGTHUNIT",
+  IFCAREAMEASURE: "AREAUNIT",
+  IFCVOLUMEMEASURE: "VOLUMEUNIT",
+};
+/** Texts are texts, even one that looks like an enumeration (".A."). */
+const TEXT_TYPES: ReadonlySet<string> = new Set(["IFCLABEL", "IFCTEXT", "IFCIDENTIFIER"]);
 const SYSTEM_TYPE_PROPS = ["järjestelmätyyppi", "systemtype", "system type"];
+/** FI_Järjestelmä's name of a system ("06 Järjestelmän nimi"): its type where the model gives no other, before an IFC
+ *  name that is often only its code (LSI001). */
+const SYSTEM_NAME_PROPS = ["järjestelmän nimi"];
 /** What a direct attribute holds, by its declared type: a reference (left out), a yes/no, a measure. */
-type AttrKind = { ref: boolean; select: boolean; bool: boolean; measure?: [string, Dim] };
+type AttrKind = { ref: boolean; select: boolean; bool: boolean; measure?: string };
 
 const NO_SKIP: ReadonlySet<string> = new Set();
 /** The type set has its name and class first; its GlobalId is not the element's. */
@@ -90,7 +192,9 @@ const TYPE_SKIP: ReadonlySet<string> = new Set(["GlobalId", "Name"]);
 
 /** Builds the index of a parsed IFClite store. */
 export class IfcLiteReader {
-  private scale: Record<Exclude<Dim, null>, number> = { len: 1, area: 1, vol: 1 };
+  /** The project's units by type; a type it does not state (or states as something unknown) is not here. */
+  private units = new Map<string, Unit>();
+  private ownUnits = new Map<number, Unit | null>();
   private extractor: EntityExtractor;
   private schema: string;
   private names = new Map<string, string[]>();
@@ -105,11 +209,16 @@ export class IfcLiteReader {
   private coveredBy = new Map<number, number>();
   /** [element, relation, host] candidates; read() keeps those whose two ends are elements of the index. */
   private hostLinks: [number, Via, number][] = [];
+  /** The names of the layers a representation or an item of one is assigned to. */
+  private layerNames = new Map<number, string[]>();
+  private drawnLayers = new Map<number, Set<string>>();
   private psetCache = new Map<number, PropSet | null>();
   private systemTypeCache = new Map<number, string>();
   /** Shared sets by a key of what they are: stored once in the index. */
   private sets: PropSet[] = [];
   private setIndex = new Map<string, number>();
+  /** The systems and groups of the System and Group sets, by their place in the index. */
+  private groupIndex = new Map<number, number>();
 
   private store: IfcDataStore;
 
@@ -131,7 +240,7 @@ export class IfcLiteReader {
       if (n.type !== "IfcProject") elements.push(this.element(n.id, n.type, parents));
       if (n.type === "IfcBuildingStorey") {
         const v = val(this.line(n.id)?.Elevation);
-        if (typeof v === "number") elevations[n.id] = this.toMetric(v, "len");
+        if (typeof v === "number") elevations[n.id] = this.metric(v, "LENGTHUNIT")[0];
       }
       for (const c of n.children) walk(c);
     };
@@ -144,6 +253,18 @@ export class IfcLiteReader {
       elements,
       elevations,
       hosts: this.hosts(elements),
+      header: this.header(),
+      groups: this.groups(),
+    };
+  }
+
+  private header(): FileHeader {
+    const h = parseSourceHeader(this.store.source);
+    return {
+      author: h?.author?.filter(Boolean).join(", ") ?? "",
+      organization: h?.organization?.filter(Boolean).join(", ") ?? "",
+      application: h?.originatingSystem ?? "",
+      time: h?.timeStamp ?? "",
     };
   }
 
@@ -194,27 +315,105 @@ export class IfcLiteReader {
     return text(this.line(id)?.Name);
   }
 
-  private toMetric(v: number, dim: Dim): number {
-    return dim ? v * this.scale[dim] : v;
+  /** A figure in SI units, with its unit: by the unit its property states (`own`), else for a length, area, volume,
+   *  mass or time (`type`) by the project's. A unit the model does not state is never guessed: the figure as it is,
+   *  without a unit. `temperature`: the figure is an absolute temperature, not a difference. */
+  private metric(v: number, type: string | null, own?: Raw, temperature = false): [number, string | undefined] {
+    const id = ref(own);
+    let u: Unit | null | undefined;
+    if (id != null) {
+      u = this.ownUnit(id);
+      // a property's own unit also says what a bare number is; a time's only where it is a time already
+      if (u && (type ? u.label !== UNIT_TYPES[type] : u.label === "s")) u = null;
+    } else u = type ? this.units.get(type) : null;
+    if (!u || (u.label === "s" && (u.num !== 1 || u.den !== 1 || u.exp !== 0))) return [v, undefined];
+    // divided by 1000, not multiplied by 0.001: 102 mm is 0.102 m, not 0.10200000000000001
+    const x = (v * u.num) / u.den;
+    const si = u.exp < 0 ? x / Number(`1e${-u.exp}`) : x * Number(`1e${u.exp}`);
+    return temperature && u.label === "K" ? [si - 273.15, "°C"] : [si, u.label];
+  }
+
+  /** The unit a property states, or null when there is no telling what its figures are in SI units. */
+  private ownUnit(id: number): Unit | null {
+    let u = this.ownUnits.get(id);
+    if (u === undefined) this.ownUnits.set(id, (u = this.readOwnUnit(id)));
+    return u;
+  }
+
+  private readOwnUnit(id: number): Unit | null {
+    const s = this.unitScale(id);
+    if (!s) return null;
+    const label = s.symbols.get("°C") === 1 ? "°C" : unitLabel(s.symbols);
+    // no unit left (m/m), or a temperature scale whose zero is not stated (a degree Fahrenheit)
+    if (!label || (label === "K" && s.type === "")) return null;
+    if (s.type === "THERMODYNAMICTEMPERATUREUNIT" && this.typeOfEntity(id) !== "IFCSIUNIT") return null;
+    if (label !== "rad") return { label, num: s.num, den: s.den, exp: s.exp };
+    // angles in degrees; a degree is one, however many digits of π / 180 the model gives it
+    const deg = 180 / Math.PI;
+    const one = (s.num / s.den) * deg * (s.exp < 0 ? 1 / Number(`1e${-s.exp}`) : Number(`1e${s.exp}`));
+    if (Math.abs(one - 1) < 1e-6) return { label: "°", num: 1, den: 1, exp: 0 };
+    return { label: "°", num: s.num * deg, den: s.den, exp: s.exp };
+  }
+
+  /** What a unit entity is in SI units: an IfcSIUnit with its prefix, an IfcConversionBasedUnit (feet, hours …) by its
+   *  conversion factor, an IfcDerivedUnit (m³/s …) by its elements; null for any other, and for one whose parts do not
+   *  agree. */
+  private unitScale(id: number, depth = 0): Scale | null {
+    const l = this.line(id);
+    if (!l || depth > 4) return null;
+    const kind = this.typeOfEntity(id);
+    if (kind === "IFCDERIVEDUNIT") return this.derivedScale(refs(l.Elements), depth);
+    const type = text(l.UnitType);
+    if (kind === "IFCSIUNIT") {
+      const si = SI_UNITS[text(l.Name)];
+      if (si?.[0] !== type) return null;
+      const [, symbol, power = 1, base = 0] = si;
+      const prefix = text(l.Prefix);
+      const e = prefix === "" ? 0 : PREFIX[prefix];
+      return e == null ? null : { type, symbols: new Map([[symbol, power]]), num: 1, den: 1, exp: e * power + base };
+    }
+    if (kind !== "IFCCONVERSIONBASEDUNIT") return null;
+    const m = ref(l.ConversionFactor);
+    const ml = m != null ? this.line(m) : null;
+    const factor = val(ml?.ValueComponent);
+    const base = ref(ml?.UnitComponent);
+    const s = base != null ? this.unitScale(base, depth + 1) : null;
+    if (typeof factor !== "number" || !(factor > 0) || !s?.type || s.type !== type) return null;
+    return { ...s, num: factor * s.num };
+  }
+
+  private derivedScale(elements: number[], depth: number): Scale | null {
+    const out = { type: "", symbols: new Map<string, number>(), num: 1, den: 1, exp: 0 };
+    for (const e of elements) {
+      const l = this.line(e);
+      const u = ref(l?.Unit);
+      const n = val(l?.Exponent);
+      const s = u != null ? this.unitScale(u, depth + 1) : null;
+      if (!s?.type || typeof n !== "number" || !Number.isInteger(n) || Math.abs(n) > 9) return null;
+      for (const [symbol, p] of s.symbols) {
+        const k = symbol === "°C" ? "K" : symbol; // a degree of difference
+        out.symbols.set(k, (out.symbols.get(k) ?? 0) + p * n);
+      }
+      for (let i = Math.abs(n); i > 0; i--) {
+        out.num *= n > 0 ? s.num : s.den;
+        out.den *= n > 0 ? s.den : s.num;
+      }
+      out.exp += s.exp * n;
+    }
+    // powers of ten and factors a float holds
+    const ok = Math.abs(out.exp) <= 300 && [out.num, out.den].every((x) => x > 1e-300 && x < 1e300);
+    return elements.length && ok ? out : null;
   }
 
   private readUnits(): void {
     const [proj] = this.ids("IFCPROJECT");
     const ua = proj != null ? ref(this.line(proj)?.UnitsInContext) : null;
     if (ua == null) return;
-    const found: Partial<Record<Exclude<Dim, null>, number>> = {};
     for (const u of refs(this.line(ua)?.Units)) {
-      const l = this.line(u);
-      if (this.typeOfEntity(u) !== "IFCSIUNIT") continue;
-      const p = l?.Prefix ? (PREFIX[val(l.Prefix) as string] ?? 1) : 1;
-      const t = val(l?.UnitType);
-      if (t === "LENGTHUNIT") found.len = p;
-      if (t === "AREAUNIT") found.area = p ** 2;
-      if (t === "VOLUMEUNIT") found.vol = p ** 3;
+      const s = this.unitScale(u);
+      const label = s && UNIT_TYPES[s.type];
+      if (label) this.units.set(s.type, { label, num: s.num, den: s.den, exp: s.exp });
     }
-    const len = found.len ?? 1;
-    // an area or volume unit the model does not state follows its length unit (a mm model usually states m², m³)
-    this.scale = { len, area: found.area ?? len ** 2, vol: found.vol ?? len ** 3 };
   }
 
   private indexRelations(): void {
@@ -291,28 +490,71 @@ export class IfcLiteReader {
       const c = ref(l?.RelatingClassification);
       if (c != null) for (const o of refs(l?.RelatedObjects)) push(this.classOf, o, c);
     }
+    for (const type of ["IFCPRESENTATIONLAYERASSIGNMENT", "IFCPRESENTATIONLAYERWITHSTYLE"])
+      for (const r of this.ids(type)) {
+        const l = this.line(r);
+        const name = text(l?.Name);
+        if (name) for (const o of refs(l?.AssignedItems)) push(this.layerNames, o, name);
+      }
   }
 
   private spatialTree(parents: Map<number, number>): TreeNode {
     const [proj] = this.ids("IFCPROJECT");
     if (proj == null) throw new Error("The file has no IfcProject");
-    const children = new Map<number, number[]>();
-    const add = (p: number, c: number) => {
-      if (parents.has(c)) return; // first parent wins (a malformed model can aggregate one element twice)
-      parents.set(c, p);
-      let a = children.get(p);
-      if (!a) children.set(p, (a = []));
-      a.push(c);
+    // what each object may be under, the best first: the whole it is a part of, the spatial element containing it, what
+    // it is nested in (building elements only: a port is no part)
+    const links: [number, number][] = [];
+    const add = (p: number | null, c: number) => {
+      if (p != null && p !== c && this.entity(p) && this.entity(c)) links.push([p, c]);
     };
     for (const r of this.ids("IFCRELAGGREGATES")) {
       const l = this.line(r);
-      const p = ref(l?.RelatingObject);
-      if (p != null) for (const c of refs(l?.RelatedObjects)) add(p, c);
+      for (const c of refs(l?.RelatedObjects)) add(ref(l?.RelatingObject), c);
     }
     for (const r of this.ids("IFCRELCONTAINEDINSPATIALSTRUCTURE")) {
       const l = this.line(r);
-      const p = ref(l?.RelatingStructure);
-      if (p != null) for (const c of refs(l?.RelatedElements)) add(p, c);
+      for (const c of refs(l?.RelatedElements)) add(ref(l?.RelatingStructure), c);
+    }
+    const placed: number[] = [];
+    const building = new Set<number>();
+    for (const [type, ids] of this.store.entityIndex.byType) {
+      if (!isPlacedProductType(type)) continue;
+      const spatial = isSpatialType(type);
+      for (const id of ids) {
+        placed.push(id);
+        if (!spatial) building.add(id);
+      }
+    }
+    for (const r of this.ids("IFCRELNESTS")) {
+      const l = this.line(r);
+      for (const c of refs(l?.RelatedObjects)) if (building.has(c)) add(ref(l?.RelatingObject), c);
+    }
+    const below = new Map<number, number[]>();
+    for (const [p, c] of links) append(below, p, c);
+    const leads = reach(proj, below);
+    // the first parent that leads to the project, else the first (a malformed model can give several)
+    for (const good of [true, false])
+      for (const [p, c] of links) if (!parents.has(c) && (!good || leads.has(p))) parents.set(c, p);
+    const children = new Map<number, number[]>();
+    const set = new Set<number>();
+    for (const [p, c] of links) {
+      if (parents.get(c) !== p || set.has(c)) continue;
+      set.add(c);
+      append(children, p, c);
+    }
+    // a building element the model places nowhere is still one: it, or the topmost one it is part of, under the project
+    const reached = reach(proj, children);
+    for (const id of placed.sort((x, y) => x - y)) {
+      if (reached.has(id)) continue;
+      let top = id;
+      const way = new Set<number>();
+      for (let cur: number | undefined = id; cur != null && !way.has(cur); cur = parents.get(cur)) {
+        way.add(cur);
+        if (isPlacedProductType(this.typeOfEntity(cur))) top = cur;
+      }
+      parents.set(top, proj);
+      append(children, proj, top);
+      for (const x of reach(top, children)) reached.add(x);
     }
     const seen = new Set<number>();
     const node = (id: number): TreeNode => {
@@ -391,6 +633,7 @@ export class IfcLiteReader {
       ].filter((p) => p.value != null && p.value !== "");
       own.push(this.add({ name: "Relations", kind: "rel", fromType: false, props }));
     }
+    const layers = this.onLayers(l);
     const psets: number[] = [];
     for (const d of this.defs.get(id) ?? []) {
       const ps = this.readSet(d.id);
@@ -409,6 +652,7 @@ export class IfcLiteReader {
       psets,
       systems: [...new Set(systems.map((g) => this.name(g) || `#${g}`))],
       systemTypes: [...new Set(systems.map((g) => this.systemType(g)))],
+      ...(layers.length ? { layers } : {}),
     };
   }
 
@@ -457,7 +701,8 @@ export class IfcLiteReader {
       } else v = val(raw);
       if (v == null || v === "") continue;
       if (typeof v === "number" && k.measure) {
-        out.push({ name, value: this.toMetric(v, k.measure[1]), unit: k.measure[0] });
+        const [value, unit] = this.metric(v, k.measure);
+        out.push({ name, value, ...(unit ? { unit } : {}) });
       } else out.push({ name, value: v });
     }
     return out;
@@ -534,6 +779,29 @@ export class IfcLiteReader {
     return out;
   }
 
+  /** The names of the layers an element is on, each once, in order: those of its representations. */
+  private onLayers(l: Line | null): string[] {
+    const shape = this.layerNames.size ? ref(l?.Representation) : null;
+    if (shape == null) return [];
+    const reps = refs(this.line(shape)?.Representations);
+    return [...new Set(reps.flatMap((r) => [...this.layersOf(r)]))].sort();
+  }
+
+  /** The layers of a representation: its own, its items', and those of the shared representations its items draw. */
+  private layersOf(rep: number): Set<string> {
+    let out = this.drawnLayers.get(rep);
+    if (out) return out;
+    this.drawnLayers.set(rep, (out = new Set(this.layerNames.get(rep))));
+    for (const item of refs(this.line(rep)?.Items)) {
+      for (const n of this.layerNames.get(item) ?? []) out.add(n);
+      if (this.typeOfEntity(item) !== "IFCMAPPEDITEM") continue;
+      const map = ref(this.line(item)?.MappingSource);
+      const drawn = map != null ? ref(this.line(map)?.MappedRepresentation) : null;
+      if (drawn != null) for (const n of this.layersOf(drawn)) out.add(n);
+    }
+    return out;
+  }
+
   private typeSet(t: number): PropSet {
     const tl = this.line(t);
     return {
@@ -594,6 +862,29 @@ export class IfcLiteReader {
     );
   }
 
+  /** A system's or group's place in the index. */
+  private groupAt(g: number): number {
+    let i = this.groupIndex.get(g);
+    if (i == null) this.groupIndex.set(g, (i = this.groupIndex.size));
+    return i;
+  }
+
+  /** The systems and groups of the System and Group sets, then those they are in in turn, each once. */
+  private groups(): GroupData[] {
+    const out: GroupData[] = [];
+    // a Map's loop goes on to what is added meanwhile: those above
+    for (const g of this.groupIndex.keys()) {
+      const l = this.line(g);
+      out.push({
+        name: text(l?.Name),
+        code: text(l?.LongName) || text(l?.Description),
+        type: this.declaredType(g),
+        in: (this.groupsOf.get(g) ?? []).map((a) => this.groupAt(a)),
+      });
+    }
+    return out;
+  }
+
   private groupSet(kind: "system" | "group", gs: number[]): PropSet {
     const join = (f: (g: number) => Value) =>
       [...new Set(gs.map(f).filter((v) => v !== null && v !== ""))].join(" / ") || null;
@@ -604,7 +895,7 @@ export class IfcLiteReader {
       props: [
         { name: "Name", value: join((g) => this.name(g)) },
         { name: "Code", value: join((g) => val(this.line(g)?.LongName) ?? val(this.line(g)?.Description)) },
-        { name: "Type", value: join((g) => val(this.line(g)?.PredefinedType) ?? val(this.line(g)?.ObjectType)) },
+        { name: "Type", value: join((g) => this.declaredType(g) || null) },
         { name: "IFC class", value: join((g) => this.className(g)) },
         // the systems and groups each is in in turn, nearest first
         {
@@ -618,31 +909,46 @@ export class IfcLiteReader {
           ),
         },
       ].filter((p) => p.value !== null && p.value !== ""),
+      groups: gs.map((g) => this.groupAt(g)),
     };
   }
 
-  /** The type of a system: FI_Järjestelmä's "Järjestelmätyyppi" (Tuloilma …), else its PredefinedType or
-   *  ObjectType, else its name without a code in brackets. */
-  private systemType(g: number): string {
-    let t = this.systemTypeCache.get(g);
-    if (t != null) return t;
+  /** A system's FI_Järjestelmä "Järjestelmätyyppi" (Tuloilma …), or with `names` another of its properties; or "". */
+  private fiSystemType(g: number, names = SYSTEM_TYPE_PROPS): string {
     const bare = (n: string) =>
       n
         .replace(/^\d+\s+/, "")
         .trim()
         .toLowerCase(); // "04 Järjestelmätyyppi"
     for (const d of this.defs.get(g) ?? []) {
-      const p = this.readSet(d.id)?.props.find((x) => SYSTEM_TYPE_PROPS.includes(bare(x.name)));
-      if (p?.value != null && p.value !== "") {
-        t = String(p.value);
-        break;
-      }
+      const p = this.readSet(d.id)?.props.find((x) => names.includes(bare(x.name)));
+      if (p?.value != null && p.value !== "") return String(p.value);
     }
+    return "";
+  }
+
+  /** A system's or group's type as the model says it: a system's FI_Järjestelmä "Järjestelmätyyppi", else its
+   *  PredefinedType where that says something (not NOTDEFINED or USERDEFINED), else its ObjectType; or "". */
+  private declaredType(g: number): string {
+    const t = this.isSystem(g) ? this.fiSystemType(g) : "";
+    if (t) return t;
+    const l = this.line(g);
+    const pre = text(l?.PredefinedType);
+    return /^(NOTDEFINED|USERDEFINED)?$/.test(pre) ? text(l?.ObjectType) : pre;
+  }
+
+  /** The type of a system: FI_Järjestelmä's "Järjestelmätyyppi" (Tuloilma …), else its PredefinedType or
+   *  ObjectType, else its FI_Järjestelmä name ("06 Järjestelmän nimi"), else its name; without a code in brackets. */
+  private systemType(g: number): string {
+    let t = this.systemTypeCache.get(g);
+    if (t != null) return t;
+    t = this.fiSystemType(g);
     if (!t) {
       const l = this.line(g);
       const pre = val(l?.PredefinedType) as string | null;
       t =
         (pre && !/^(NOTDEFINED|USERDEFINED)$/.test(pre) ? pre : text(l?.ObjectType)) ||
+        this.fiSystemType(g, SYSTEM_NAME_PROPS).replace(/\s*\([^)]*\)\s*$/, "") ||
         this.name(g).replace(/\s*\([^)]*\)\s*$/, "") ||
         `#${g}`;
     }
@@ -660,14 +966,17 @@ export class IfcLiteReader {
     const layers = (ls: Line | null) => {
       const items = refs(ls?.MaterialLayers).map((x) => this.line(x));
       names = items.map((x) => nameOf(x?.Material) || text(x?.Name));
-      const thick = items.map((x) => this.toMetric((val(x?.LayerThickness) as number) ?? 0, "len"));
+      const thick = items.map((x) => this.metric((val(x?.LayerThickness) as number) ?? 0, "LENGTHUNIT"));
       if (val(ls?.LayerSetName)) props.push({ name: "Layer set", value: val(ls?.LayerSetName) });
       if (items.length) {
         props.push({
           name: "Layers",
-          value: items.map((_, i) => `${names[i] || "?"} ${Math.round(thick[i] * 1000)} mm`).join(" / "),
+          value: thick
+            .map(([t, unit], i) => `${names[i] || "?"} ${unit ? `${Math.round(t * 1000)} mm` : t}`)
+            .join(" / "),
         });
-        props.push({ name: "Thickness", value: thick.reduce((a, b) => a + b, 0), unit: "m" });
+        const unit = thick[0][1];
+        props.push({ name: "Thickness", value: thick.reduce((a, [t]) => a + t, 0), ...(unit ? { unit } : {}) });
       }
     };
     const set = (r: Raw) => (typeof r === "number" ? this.line(r) : null);
@@ -708,11 +1017,13 @@ export class IfcLiteReader {
     return [...out].map(([name, value]) => ({ name, value }));
   }
 
-  /** A measure converted to SI units where it is a length, area or volume. */
-  private measure(x: Raw): [Value, string | undefined] {
-    const m = isTyped(x) ? MEASURE[x[0]] : undefined;
+  /** A value, a figure converted where the model states its unit (its property's own, else the project's for its
+   *  measure type). */
+  private measure(x: Raw, own: Raw): [Value, string | undefined] {
     const v = val(x);
-    return m && typeof v === "number" ? [this.toMetric(v, m[1]), m[0]] : [v, undefined];
+    if (typeof v !== "number") return [v, undefined];
+    const type = isTyped(x) ? x[0] : "";
+    return this.metric(v, MEASURE[type] ?? null, own, type === "IFCTHERMODYNAMICTEMPERATUREMEASURE");
   }
 
   private readSet(id: number): PropSet | null {
@@ -729,10 +1040,12 @@ export class IfcLiteReader {
             take(refs(ql.HasQuantities), `${prefix}${text(ql.Name)}.`); // IfcPhysicalComplexQuantity
             continue;
           }
-          const key = Object.keys(QTO_UNIT).find((k) => ql?.[k] != null);
+          const key = Object.keys(QTO_TYPE).find((k) => ql?.[k] != null);
           if (!key || !ql) continue;
-          const [unit, dim] = QTO_UNIT[key];
-          props.push({ name: prefix + text(ql.Name), value: this.toMetric(val(ql[key]) as number, dim), unit });
+          const type = QTO_TYPE[key];
+          const v = Number(val(ql[key]));
+          const [value, unit] = type === "" ? [v, "pcs"] : this.metric(v, type, ql.Unit);
+          props.push({ name: prefix + text(ql.Name), value, ...(unit ? { unit } : {}) });
         }
       };
       take(refs(l?.Quantities), "");
@@ -751,16 +1064,22 @@ export class IfcLiteReader {
           const kind = this.typeOfEntity(p);
           let v: Value = null;
           let unit: string | undefined;
-          if (kind === "IFCPROPERTYSINGLEVALUE") [v, unit] = this.measure(pl.NominalValue);
+          if (kind === "IFCPROPERTYSINGLEVALUE") [v, unit] = this.measure(pl.NominalValue, pl.Unit);
           else if (kind === "IFCPROPERTYENUMERATEDVALUE") v = list(pl.EnumerationValues).map(val).join(", ");
           else if (kind === "IFCPROPERTYLISTVALUE") v = list(pl.ListValues).map(val).join(", ");
           else if (kind === "IFCPROPERTYBOUNDEDVALUE") {
-            // "min – max" (the set point if given)
-            const [lo, u1] = this.measure(pl.LowerBoundValue);
-            const [hi, u2] = this.measure(pl.UpperBoundValue);
-            const [sp] = this.measure(pl.SetPointValue);
-            unit = u1 ?? u2;
-            v = sp ?? [lo, hi].filter((x) => x != null).join(" – ");
+            // the set point, else "min – max unit"
+            const [lo, u1] = this.measure(pl.LowerBoundValue, pl.Unit);
+            const [hi, u2] = this.measure(pl.UpperBoundValue, pl.Unit);
+            const [sp, u3] = this.measure(pl.SetPointValue, pl.Unit);
+            unit = u1 ?? u2 ?? u3;
+            v = sp;
+            if (v == null) {
+              const ends = [lo, hi].filter((x) => x != null);
+              v = ends.map((x) => (typeof x === "number" ? Number(x.toPrecision(12)) : x)).join(" – ");
+              if (unit) v += ` ${unit}`;
+              unit = undefined;
+            }
           } else if (kind === "IFCPROPERTYTABLEVALUE") {
             const defined = list(pl.DefinedValues);
             v = list(pl.DefiningValues)
@@ -781,14 +1100,42 @@ export class IfcLiteReader {
   }
 }
 
-/** A class whose instances belong in the spatial tree: building elements and the spatial structure. Not openings
- *  (they void an element) nor virtual elements (space boundaries). For checking that a reader left nothing out. */
+const placedTypes = new Map<string, boolean>();
+
+/** A class whose every instance is in the model's structure, wherever the model places it: building elements and the
+ *  spatial structure. Not openings (they void an element) nor virtual elements (space boundaries). */
 export function isPlacedProductType(type: string): boolean {
-  const chain = getInheritanceChainAcrossSchemas(type.toUpperCase());
-  return (
-    chain.includes("IfcSpatialStructureElement") ||
-    (chain.includes("IfcElement") && !chain.includes("IfcFeatureElement") && !chain.includes("IfcVirtualElement"))
-  );
+  let v = placedTypes.get(type);
+  if (v == null) {
+    const chain = getInheritanceChainAcrossSchemas(type.toUpperCase());
+    v =
+      chain.includes("IfcSpatialStructureElement") ||
+      (chain.includes("IfcElement") && !chain.includes("IfcFeatureElement") && !chain.includes("IfcVirtualElement"));
+    placedTypes.set(type, v);
+  }
+  return v;
+}
+
+const isSpatialType = (type: string) =>
+  getInheritanceChainAcrossSchemas(type.toUpperCase()).includes("IfcSpatialStructureElement");
+
+const append = (m: Map<number, number[]>, k: number, v: number) => {
+  const a = m.get(k);
+  if (a) a.push(v);
+  else m.set(k, [v]);
+};
+
+/** An object and everything under it. */
+function reach(from: number, children: Map<number, number[]>): Set<number> {
+  const out = new Set([from]);
+  const todo = [from];
+  for (let id = todo.pop(); id != null; id = todo.pop())
+    for (const c of children.get(id) ?? [])
+      if (!out.has(c)) {
+        out.add(c);
+        todo.push(c);
+      }
+  return out;
 }
 
 /** Parses IFC bytes with IFClite's columnar parser. */

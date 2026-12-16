@@ -10,47 +10,19 @@
 // ModelIndexData or in its compact wire format) – must read to the same summary and be shown whole too.
 // Without models the suite is skipped. One model is in memory at a time.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { expandIndex, isCompactIndex, ModelIndex, type ModelIndexData } from "@open-model-viewer/core";
-import { isPlacedProductType, readIndex } from "@open-model-viewer/engine-ifclite/reader";
+import { readIndex } from "@open-model-viewer/engine-ifclite/reader";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { localDir, localModels, ROOT } from "../../../../tools/takeoff-oracle/local-models.ts";
+import { isPlaced } from "./classes.ts";
 import { displayCoverage } from "./coverage.ts";
 import { inputFromIndex } from "./from-index.ts";
 import { checkInvariants } from "./invariants.ts";
 import { diff, elementRecords, type GoldenSummary, summarize } from "./summary.ts";
 
-const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
-const DIR = resolve(ROOT, process.env.OMV_GOLDEN_DIR ?? ".local/golden");
+const DIR = resolve(ROOT, process.env.OMV_GOLDEN_DIR ?? join(localDir(), "golden"));
 const UPDATE = process.env.OMV_GOLDEN_UPDATE === "1";
-
-interface Model {
-  name: string;
-  path: string;
-}
-
-/** "name=path" or a bare path per line (or separated by ";"); else .local/golden.json: {"models": {name: path}}. */
-function models(): Model[] {
-  const name = (p: string) =>
-    basename(p)
-      .replace(/\.ifc$/i, "")
-      .replace(/[^\w.-]+/g, "_");
-  const env = process.env.OMV_GOLDEN_MODELS;
-  if (env)
-    return env
-      .split(/[\n;]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((s) => {
-        const i = s.indexOf("=");
-        return i > 0 ? { name: s.slice(0, i), path: s.slice(i + 1) } : { name: name(s), path: s };
-      });
-  const cfg = join(ROOT, ".local/golden.json");
-  if (!existsSync(cfg)) return [];
-  const m = JSON.parse(readFileSync(cfg, "utf8")).models ?? {};
-  const list: [string, string][] = Array.isArray(m) ? m.map((p: string) => [name(p), p]) : Object.entries(m);
-  return list.map(([n, p]) => ({ name: n, path: isAbsolute(p) ? p : resolve(ROOT, p) }));
-}
 
 const json = (x: unknown) => `${JSON.stringify(x, null, 1)}\n`;
 
@@ -76,7 +48,7 @@ function explain(name: string, ours: GoldenSummary, golden: GoldenSummary, recor
   return out;
 }
 
-const list = models();
+const list = localModels();
 
 describe.skipIf(!list.length)("golden models", () => {
   for (const model of list)
@@ -99,7 +71,7 @@ describe.skipIf(!list.length)("golden models", () => {
 
       it.skipIf(missing)("reads like its golden summary", () => {
         const input = inputFromIndex(m as ModelIndex);
-        const ours = summarize(input, text, isPlacedProductType);
+        const ours = summarize(input, text, isPlaced);
         const records = elementRecords(input);
         writeFileSync(join(DIR, `${model.name}.ours.json`), json(ours));
         writeFileSync(
@@ -121,7 +93,7 @@ describe.skipIf(!list.length)("golden models", () => {
       });
 
       it.skipIf(missing)("holds the invariants", () => {
-        expect(checkInvariants(m as ModelIndex, { step: text, placed: isPlacedProductType })).toEqual([]);
+        expect(checkInvariants(m as ModelIndex, { step: text, placed: isPlaced })).toEqual([]);
       });
 
       it.skipIf(missing)("shows every set and property (Columns menu, inspector, columns)", () => {
@@ -138,12 +110,12 @@ describe.skipIf(!list.length)("golden models", () => {
           const data: ModelIndexData = isCompactIndex(raw) ? expandIndex(raw) : raw;
           const other = new ModelIndex(data);
           const input = inputFromIndex(other);
-          const theirs = summarize(input, text, isPlacedProductType);
+          const theirs = summarize(input, text, isPlaced);
           const engine = dump.slice(model.name.length + 1, -".index.json".length);
           writeFileSync(join(DIR, `${model.name}.${engine}.json`), json(theirs));
           const golden = JSON.parse(readFileSync(join(DIR, `${model.name}.golden.json`), "utf8")) as GoldenSummary;
           expect(explain(model.name, theirs, golden, elementRecords(input))).toEqual([]);
-          expect(checkInvariants(other, { step: text, placed: isPlacedProductType })).toEqual([]);
+          expect(checkInvariants(other, { step: text, placed: isPlaced })).toEqual([]);
           expect(displayCoverage(other)).toEqual([]);
         });
     });

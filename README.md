@@ -13,14 +13,21 @@ The app and its documentation are available in English and Finnish.
 
 - Opens IFC 2x3 / 4 / 4.3 files (button, drag and drop), several models together.
 - 3D view: orbit about the point under the pointer, zoom to the cursor, a view cube for top / front / side views,
-  pick (Ctrl/Shift adds to the selection), double-click to focus, hide / isolate / show all.
-- Structure tree by location, by storey, by type or by system type, with visibility per node and per class.
-- Properties of an element (attributes, type, material, classification, systems, property and quantity sets), a summary
+  pan with the wheel pressed, pick (Ctrl adds to the selection, Shift selects a range in the lists), double-click to focus, hide / isolate / show all,
+  spaces on and off, parts see-through, level and upright section cuts at a surface or a storey, the distance between
+  two points.
+- Structure tree by location, storey, class and type, material, system type, layer or model, with a search and
+  visibility per row.
+- Properties of an element (attributes, type, material, classification, systems, layers, property and quantity sets) with a search, a summary
   of many selected elements, the sums of a table group.
-- Tables of rooms and elements: grouping in several levels with sums, identical items merged into one row, columns from
-  the model's own properties, sorting, export to Excel (.xlsx with outline) and CSV, copy to the clipboard.
+- Tables of rooms and elements, of the whole model or what is visible or selected: grouping in several levels with sums, identical items merged into one row, columns from
+  the model's own properties, filters, sorting, export to Excel (.xlsx with outline) and CSV, copy to the clipboard.
 - Desktop app for large models (1 GB and more): the file is read from disk, not loaded into memory. No size limits
   anywhere – above a size you can change in the settings, the app warns and you decide.
+- The desktop app can be used by talking to Claude or another AI assistant (MCP), if you connect one:
+  [install](apps/claude-plugin).
+- The desktop app also works from the command line, for agents, scripts and CI: overview, quantities, properties and
+  export, with the same figures ([command line](#command-line)).
 - English and Finnish (FI | EN in the top bar), light and dark theme.
 
 <!-- Screenshot: docs/DOKUMENTAATIO.md, section 9 -->
@@ -31,7 +38,26 @@ The app and its documentation are available in English and Finnish.
 - **Desktop app** for macOS, Windows and Linux, for models of 1 GB and more:
   [GitHub Releases](https://github.com/OrigoLabra/open-model-viewer/releases/latest). The installers are not signed
   yet; the [install guide](apps/docs/docs/guide/desktop.md) shows how to open them.
+- **With Claude** – the desktop app and a small extension (MCP): [how to install](apps/claude-plugin).
 - **Documentation** – [viewer.origolabra.com/docs/](https://viewer.origolabra.com/docs/getting-started) *(source in [`apps/docs`](apps/docs))*
+
+### Command line
+
+The desktop app answers on the command line too, for AI agents such as Claude Code, scripts and CI. The figures are the
+app's own table's, as through Claude; the app opens the model without its window if it is not running, and nothing goes
+to the network.
+
+```bash
+open-model-viewer overview talo.ifc
+open-model-viewer quantities talo.ifc --class walls --group-by storey --group-by type
+open-model-viewer quantities talo.ifc --format csv > table.csv
+open-model-viewer properties talo.ifc --id 2O2Fr$t4X7Zf8NOew3FLOH --search fire
+open-model-viewer export talo.ifc --table rooms --out rooms.xlsx
+```
+
+`--json` gives one line of JSON; exit codes: 0 done, 1 the app could not do it (it says why), 2 wrong arguments or no
+such file, 3 the app did not answer. `open-model-viewer --help` lists the options; the
+[guide](apps/docs/docs/guide/cli.md) says where the program is on each system.
 
 ### Desktop downloads
 
@@ -42,7 +68,7 @@ The app and its documentation are available in English and Finnish.
 
 | OS | File |
 |---|---|
-| macOS 11+ (Apple Silicon and Intel) | `Open.Model.Viewer_<version>_universal.dmg` |
+| macOS 11+ | `Open.Model.Viewer_<version>_universal.dmg`, or `_aarch64.dmg` (Apple silicon only) |
 | Windows 10/11 | `Open.Model.Viewer_<version>_x64_en-US.msi` (or `_x64-setup.exe` without admin rights) |
 | Linux | `.AppImage` or `.deb` |
 

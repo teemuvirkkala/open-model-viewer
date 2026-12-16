@@ -2,17 +2,23 @@
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 // The 3D view's host: the Viewer is made once and handed to the session; React never re-renders the canvas.
 import { Viewer } from "@open-model-viewer/viewer";
-import { EyeOff, Focus, ScanSearch, X } from "lucide-react";
+import { Blend, EyeOff, Focus, ScanSearch, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { viewerDebug } from "../debug.ts";
 import { useT } from "../i18n/index.ts";
-import { session } from "../session.ts";
+import { SPACE, session } from "../session.ts";
 import { useUi } from "../store.ts";
 import { EmptyState } from "./EmptyState.tsx";
+import { MeasureBar } from "./MeasureBar.tsx";
+import { SectionBar } from "./SectionBar.tsx";
 
 /** The theme's colour of selected elements in 3D (--highlight-3d in @open-model-viewer/theme). */
 const highlight3d = () =>
   getComputedStyle(document.documentElement).getPropertyValue("--highlight-3d").trim() || "#1f6bff";
+
+/** Two presses are a double click: at most this far apart in time and place. */
+const DOUBLE_MS = 500;
+const DOUBLE_PX = 6;
 
 export function Viewport() {
   const host = useRef<HTMLDivElement>(null);
@@ -31,17 +37,35 @@ export function Viewport() {
     if (!el) return;
     // ?webgl forces WebGL 2 (the fallback where WebGPU is missing) for comparison and tests
     const forceWebGL = new URLSearchParams(location.search).has("webgl");
-    // spaces hidden at first: they cover the rooms' contents (the class list shows them again)
+    // spaces set aside at first: they cover the rooms' contents (the tree shows them)
     const v = new Viewer(el, {
       highlight: highlight3d(),
-      hiddenClasses: ["IfcSpace"],
+      hiddenClasses: [SPACE],
       forceWebGL,
       debug: viewerDebug.current, // ?omvBench only
       culling: useUi.getState().culling,
+      seeThroughOpacity: useUi.getState().opacity / 100,
     });
     session.attach(v);
-    const unCulling = useUi.subscribe((s, prev) => s.culling !== prev.culling && v.setCulling(s.culling));
+    const unsubscribe = useUi.subscribe((s, prev) => {
+      if (s.culling !== prev.culling) v.setCulling(s.culling);
+      if (s.opacity !== prev.opacity) v.setSeeThroughOpacity(s.opacity / 100);
+    });
+    // the click before, if it opened the right panel: the element under the pointer may be another now, or the panel
+    const before = (e: MouseEvent) => {
+      const o = session.opener;
+      if (
+        !o ||
+        performance.now() - o.time > DOUBLE_MS ||
+        Math.hypot(e.clientX - o.at.x, e.clientY - o.at.y) > DOUBLE_PX
+      )
+        return null;
+      return o;
+    };
     const dbl = (e: MouseEvent) => {
+      if (useUi.getState().tool) return; // two clicks of a tool
+      const o = before(e);
+      if (o) return session.fit([o.id]);
       if (e.target !== v.renderer.domElement) return; // the canvas (made anew if the GPU drops it), not the view cube
       void v.pickAt(e.clientX, e.clientY).then((id) => {
         const sel = useUi.getState().selection.ids;
@@ -49,9 +73,22 @@ export function Viewport() {
       });
     };
     el.addEventListener("dblclick", dbl);
+    // a double click whose second press is on the panel that came under the pointer: it is the 3D view's, not the panel's
+    const onPanel = (e: MouseEvent) => {
+      const o = before(e);
+      if (!o || e.button !== 0 || el.contains(e.target as Node)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.type !== "pointerdown") return;
+      o.time = performance.now(); // its click too
+      session.fit([o.id]);
+    };
+    const presses = ["pointerdown", "mousedown", "click", "dblclick"] as const;
+    for (const type of presses) window.addEventListener(type, onPanel, true);
     return () => {
+      for (const type of presses) window.removeEventListener(type, onPanel, true);
       el.removeEventListener("dblclick", dbl);
-      unCulling();
+      unsubscribe();
       if (session.viewer === v) session.viewer = null;
       v.dispose();
     };
@@ -73,6 +110,8 @@ export function Viewport() {
       <div ref={host} className="viewport-canvas" data-testid="viewer" />
       {!model && !indexing && <EmptyState />}
       <ViewBadges />
+      <SectionBar />
+      <MeasureBar />
     </section>
   );
 }
@@ -80,7 +119,8 @@ export function Viewport() {
 /** The selection's and the hidden elements' counts, with what can be done to them (also by keyboard). */
 function ViewBadges() {
   const { t } = useT();
-  const sel = useUi((s) => s.selection.ids.length);
+  const ids = useUi((s) => s.selection.ids);
+  const sel = ids.length;
   useUi((s) => s.visVersion);
   const hidden = session.viewer?.hiddenCount ?? 0;
   if (!sel && !hidden) return null;
@@ -94,8 +134,13 @@ function ViewBadges() {
       {sel > 0 && (
         <div className="badge" data-testid="sel-badge">
           <span className="badge-text">{t("view.selected", { count: sel })}</span>
-          {icon(t("view.focus"), () => session.fit(useUi.getState().selection.ids), ScanSearch)}
+          {icon(t("view.focus"), () => session.fit(ids), ScanSearch)}
           {icon(t("view.hide"), () => session.hideSelected(), EyeOff)}
+          {icon(
+            t(session.solidState(ids) === "off" ? "view.solid" : "view.seeThrough"),
+            () => session.toggleSelectionSeeThrough(),
+            Blend,
+          )}
           {icon(t("view.isolate"), () => void session.isolate(), Focus)}
           {icon(t("view.clear"), () => session.select({ ids: [] }), X)}
         </div>

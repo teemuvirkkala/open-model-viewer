@@ -16,6 +16,32 @@ hiottavaa: tarkista luvut mallista ennen kuin luotat niihin.
 
 Sarakkeet, joilla ei ole mallissa arvoja, jätetään pois: talotekniikkamallissa ei ole aloja eikä arkkitehtimallissa järjestelmiä.
 
+## Osat, jotka ovat malleissa useaan kertaan
+
+Kahdessa mallissa on usein sama osa: sama seinä arkkitehdin ja rakennesuunnittelijan mallissa. Osa, jolla on sama GUID,
+sama luokka ja sama paikka (millimetrin tarkkuudella), on **yksi rivi ja lasketaan kerran**; rivillä on ensin avatun
+mallin luvut. Osat, joilla on sama GUID eri paikoissa, lasketaan kaikki, ja samoin ne, joiden paikkaa ei tiedetä:
+mieluummin osa liikaa ja siitä huomio kuin osa liian vähän.
+
+Kun laskennasta on kerrottavaa, data-alueen yläreunassa on varoitusnappi, jossa on luku. Siitä avautuu luettelo: montako
+osaa laskettiin kerran (ja eroavatko niiden luvut mallien välillä), montako osaa laskettiin, vaikka niillä on sama GUID,
+ja monellako kokonaisuudella on luku summassa osiensa lisäksi. **Näytä** valitsee kyseiset osat. Kun avaat tai suljet
+mallin, kaikki lasketaan uudestaan.
+
+## Kaikki, näkyvät tai valitut
+
+Data-alueen yläreunan kytkin valitsee, mistä osista taulukot tehdään:
+
+- **Kaikki** (aluksi): avointen mallien kaikki osat riippumatta siitä, mitä 3D-näkymässä näkyy.
+- **Näkyvät**: 3D-näkymässä näkyvät osat, eli ei piilotettuja. Läpinäkyvä osa on näkyvä.
+  Osa, jolla ei ole omaa muotoa, esimerkiksi syöksyistä koostuva porras, on taulukossa, kun jokin sen osista näkyy. Tilat ovat
+  taulukossa, kun ne on laitettu näkyviin.
+- **Valitut**: 3D-näkymässä tai rakennepuussa valitut osat. Taulukon rivin klikkaus valitsee rivin, mutta muut rivit
+  pysyvät taulukossa; klikkaa **Valitut** uudelleen, kun haluat jättää vain sen, mikä on nyt valittuna.
+
+Ryhmät, määrät, summat, suodattimet ja viennit koskevat silloin näitä osia. Taulukko päivittyy, kun piilotat, näytät ja
+valitset osia. Leikkaus ei vaikuta siihen. Valintaa ei tallenneta: sovellus alkaa aina kaikista.
+
 ## Sarakkeet mallin ominaisuuksista
 
 Lisää sarakkeeksi mikä tahansa valittujen osien ominaisuus tai määrä (Pset_WallCommon, Qto_…, materiaali,
@@ -36,15 +62,22 @@ Lukuarvoinen sarake näytetään arvona tai summana:
 
 Määräsetit (Qto_…, `IfcElementQuantity`) summataan ja muut näytetään arvoina, kunnes valitset toisin sarakkeen
 otsikkovalikosta (**Arvo** / **Summa**). Valinta seuraa ominaisuussetin ja ominaisuuden nimeä, joten se pätee
-jokaisessa mallissa, jossa sama ominaisuus on, ja se muistetaan laitteellasi. Yksikkö tulee arvon mittatyypistä
-(m, m², m³, kg, kpl); luku ilman yksikköä näytetään sellaisenaan. Tekstisarakkeet ovat arvoja kuten ennenkin.
+jokaisessa mallissa, jossa sama ominaisuus on, ja se muistetaan laitteellasi. Yksikkö on se, jonka malli kertoo
+SI-yksiköissä (m, m², m³, kg, m³/s, W, Pa …; [miten](./data-correctness.md#miten-luvut-lasketaan)); luku ilman yksikköä näytetään sellaisenaan.
+Ominaisuus, jolla on avoimissa malleissa eri yksiköitä, on tekstisarake: sen lukuja ei lasketa yhteen. Tekstisarakkeet ovat arvoja kuten ennenkin.
 
 Viennit seuraavat taulukkoa: summatun sarakkeen summat ovat CSV:ssä ja työkirjassa, arvosarakkeen arvot.
 
 ## Ryhmittely, lajittelu ja summat
 
 Ryhmittele yhden tai useamman sarakkeen mukaan (esim. luokka → kerros → tyyppi). Jokaisella ryhmällä on määrä ja summat;
-ryhmät voi avata ja sulkea. Rivien valinta valitsee osat 3D:ssä ja päinvastoin.
+ryhmät voi avata ja sulkea. Rivien valinta valitsee osat 3D:ssä ja päinvastoin. Ctrl + klikkaus (Macissa Cmd)
+lisää tai poistaa rivin ja Shift + klikkaus valitsee välin, myös ryhmäriveistä; kaksoisklikkaus kohdistaa näkymän rivin osiin
+([valinta](./viewing#valinta-ja-ominaisuudet)).
+
+Mallin tasot ovat osataulukon **Tasot**-sarakkeessa, joka on piilossa, kunnes näytät sen tai ryhmittelet sen mukaan.
+Usealla tasolla oleva osa on yhdellä rivillä tasojensa yhteisessä ryhmässä (`A / B`), joten mitään ei lasketa kahteen
+kertaan.
 
 ## Suodatus
 

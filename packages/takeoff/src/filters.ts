@@ -3,6 +3,7 @@
 // Column filters: only the rows whose cells pass every column's filter. Applied to the rows before grouping and
 // merging, so the groups, their sums, the total and the exports are those of the filtered rows. No row is copied: the
 // filtered rows are the same row objects, in a new array only when a filter is on.
+import { decimals, round, valueKey } from "./figures.ts";
 import { compareText, EMPTY } from "./grouping.ts";
 import { aggOf, type Cell, type Col, type Dataset, type Row } from "./tables.ts";
 
@@ -25,7 +26,7 @@ export type Filters = Readonly<Record<string, ColFilter>>;
 const isEmpty = (v: Cell | undefined) => v == null || v === "";
 
 /** A cell as a value of the value list (an empty cell: EMPTY). */
-export const filterValue = (v: Cell | undefined): string => (isEmpty(v) ? EMPTY : String(v));
+export const filterValue = (v: Cell | undefined): string => valueKey(v) || EMPTY;
 
 const hasNum = (x: number | null | undefined): x is number => typeof x === "number" && Number.isFinite(x);
 
@@ -57,13 +58,20 @@ function testOf(c: Col, f: ColFilter): Test {
     tests.push((r) => keep.has(filterValue(r[k])));
   }
   if (hasNum(f.min) || hasNum(f.max)) {
-    const p = 10 ** (c.digits ?? 2);
+    const digits = c.digits ?? 2;
     const lo = hasNum(f.min) ? f.min : Number.NEGATIVE_INFINITY;
     const hi = hasNum(f.max) ? f.max : Number.POSITIVE_INFINITY;
+    // Rounding is slow and moves a figure by half of the column's last decimal at most: farther than that from both ends
+    // the figure itself tells (but for one so large that a float has no such decimals).
+    const near = 10 ** -digits;
     tests.push((r) => {
       const v = r[k];
       if (typeof v !== "number") return false;
-      const s = Math.round(v * p) / p;
+      if (v < 1e9 && v > -1e9) {
+        if (v < lo - near || v > hi + near) return false;
+        if (v > lo + near && v < hi - near) return true;
+      }
+      const s = round(v, decimals(v, digits));
       return s >= lo && s <= hi;
     });
   }
@@ -114,7 +122,7 @@ export function valueCounts(rows: readonly Row[], key: string): { values: ValueC
     const v = r[key];
     if (isEmpty(v)) empty++;
     else {
-      const s = String(v);
+      const s = valueKey(v);
       by.set(s, (by.get(s) ?? 0) + 1);
     }
   }

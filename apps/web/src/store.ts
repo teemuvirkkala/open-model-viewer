@@ -4,13 +4,20 @@
 // 3D view and the tables live outside React in the session (session.ts); a counter here tells React that they changed.
 import { OPEN_DEFAULTS, type OpenAnswer, type OpenSettings } from "@open-model-viewer/core";
 import { type Agg, type Filters, type Lang, loadAggregate, storeAggregate } from "@open-model-viewer/takeoff";
-import { CULLING_DEFAULTS, type Culling } from "@open-model-viewer/viewer";
+import { CULLING_DEFAULTS, type Culling, type Distances } from "@open-model-viewer/viewer";
 import { create } from "zustand";
+import type { OpenSets, View } from "./properties.ts";
+import type { Picked } from "./selection.ts";
 
 export type Theme = "light" | "dark";
-export type TreeMode = "spatial" | "storey" | "type" | "system";
+export type TreeMode = "spatial" | "storey" | "type" | "material" | "system" | "layer" | "model";
+/** What the left panel's tree is for: choosing and hiding the model's parts, or making them see-through. */
+export type LeftPanel = "structure" | "transparency";
 /** Per table: the columns' order, the hidden ones and the columns added from the model's properties. */
 export type ColPrefs = { order: string[]; hidden: string[]; props: string[] };
+/** Which elements the tables are made of: all of them, those visible in the 3D view, or the selected ones. */
+export const SCOPES = ["all", "visible", "selected"] as const;
+export type TableScope = (typeof SCOPES)[number];
 export type SortState = { key: string | null; dir: 1 | -1 };
 
 /** What the inspector shows: one element, a merged row's identical items, a group of the table, or a selection. */
@@ -18,8 +25,8 @@ export type Selection = {
   ids: readonly number[];
   /** Heading for many: the tree node's or group's name. */
   title?: string;
-  /** The tree node that made the selection (marked in the tree). */
-  node?: string;
+  /** The rows of the tree or the table it was picked by (marked there; a Shift range starts from their anchor). */
+  pick?: Picked;
   /** The table group that made the selection: its path (the inspector shows its sums). */
   group?: string;
   /** A merged table row: its identical items. */
@@ -27,6 +34,9 @@ export type Selection = {
   /** Made in the table (the table does not scroll to it). */
   fromTable?: boolean;
 };
+
+/** The tools that take the 3D view's clicks, one at a time. */
+export type Tool = "section" | "measure";
 
 /** The steps of opening a model (their words are in the locale files under progress.*). */
 export type Stage = "read" | "geometry" | "properties";
@@ -62,15 +72,21 @@ interface Remembered {
   theme: Theme;
   left: boolean;
   right: boolean;
+  /** A click on an element opens the right panel (until the user closes it with something selected). */
+  rightAuto: boolean;
   data: boolean;
   leftW: number;
   rightW: number;
   dataH: number;
   treeMode: TreeMode;
+  /** How opaque the see-through elements are, in per cent. */
+  opacity: number;
   tab: string;
   grouping: Record<string, string[]>;
   columns: Record<string, ColPrefs>;
-  classesOpen: boolean;
+  /** The properties panel: its view, and the sets opened and closed. */
+  propView: View;
+  setsOpen: OpenSets;
   /** Warn before opening when the models open together would be above this many MB (settings menu). */
   noticeMB: number;
   /** Desktop: open models of `nativeMB` and more with the native engine (settings menu). */
@@ -92,13 +108,17 @@ export interface TooLarge {
   answer: (a: OpenAnswer) => void;
 }
 
-interface UiState extends Remembered {
+export interface UiState extends Remembered {
   /** Property columns of figures as values or summed, as the user chose, by set and property (propKey): in every
    *  model. Kept
    *  on the device under its own key in a versioned form (AGG_KEY). */
   aggregate: Record<string, Agg>;
   /** The tables' column filters, per table: for this session only (not kept on the device). */
   filters: Record<string, Filters>;
+  /** The elements the tables are made of, and those of the scope "selected": the selection as last made elsewhere than
+   *  in a table (a click on a row must not take the other rows away). */
+  scope: TableScope;
+  scopeIds: readonly number[];
   /** The open models together (null: nothing open). */
   model: ModelInfo | null;
   models: ModelEntry[];
@@ -106,12 +126,27 @@ interface UiState extends Remembered {
   /** Reading a model's properties in the background (the 3D view is in use meanwhile): shown in the status bar. */
   indexing: Progress | null;
   selection: Selection;
-  /** Bumped when the model's visibility changed. */
+  /** The spaces are shown (off at first: they cover the rooms' contents). */
+  spaces: boolean;
+  /** What is see-through: nothing, elements made so, or everything but what was selected. */
+  seeThrough: "none" | "some" | "others";
+  /** The tool that has the 3D view's clicks (null: they select). */
+  tool: Tool | null;
+  /** How many planes the model is cut by. */
+  cuts: number;
+  /** The left panel that is open, or opens next (not kept on the device). */
+  leftPanel: LeftPanel;
+  /** The points measured between (0–2), and the distance once there are two. */
+  measure: { points: number; result: Distances | null };
+  /** Bumped when what is visible, or see-through, changed. */
   visVersion: number;
   /** Bumped when the tables were rebuilt (new model, language, property columns). */
   dataVersion: number;
   sort: SortState;
   toast: { text: string; n: number } | null;
+  /** The panels' searches: kept while a panel is closed and from element to element, not on the device. */
+  treeSearch: string;
+  propSearch: string;
   about: boolean;
   /** A file above the size limit, waiting for the user's answer. */
   tooLarge: TooLarge | null;
@@ -125,15 +160,18 @@ const DEFAULTS: Remembered = {
   theme: "light",
   left: true,
   right: true,
+  rightAuto: true,
   data: true,
   leftW: 300,
   rightW: 340,
   dataH: 300,
   treeMode: "spatial",
+  opacity: 10,
   tab: "rooms",
   grouping: { rooms: ["storey"], elements: ["cls", "type"] },
   columns: {},
-  classesOpen: true,
+  propView: "info",
+  setsOpen: {},
   ...OPEN_DEFAULTS,
   culling: CULLING_DEFAULTS,
 };
@@ -187,15 +225,25 @@ export const useUi = create<UiState>((set) => ({
   ...initial(browserLang),
   aggregate: loadAgg(),
   filters: {},
+  scope: "all",
+  scopeIds: [],
   model: null,
   models: [],
   progress: null,
   indexing: null,
   selection: { ids: [] },
+  spaces: false,
+  seeThrough: "none",
+  tool: null,
+  cuts: 0,
+  measure: { points: 0, result: null },
   visVersion: 0,
   dataVersion: 0,
   sort: { key: null, dir: 1 },
   toast: null,
+  treeSearch: "",
+  leftPanel: "structure",
+  propSearch: "",
   about: false,
   tooLarge: null,
   set: (p) => set(p),
@@ -248,6 +296,27 @@ export function openSettings(): OpenSettings {
   };
 }
 export const setUi = (p: Partial<UiState>) => useUi.getState().set(p);
+
+/** How opaque the see-through elements can be made, in per cent: they never disappear, and at 100 % they are solid. */
+export const OPACITY = { min: 10, max: 100, step: 5 };
+
+/** How narrow and how wide a side panel can be dragged. */
+export const PANEL_W = { min: 220, max: 640 };
+
+/** The user opens or closes a side panel. The right one closed with something selected stays closed when elements are
+ *  clicked, until the user opens it. */
+export function togglePanel(side: "left" | "right"): void {
+  const s = ui();
+  if (side === "left") setUi({ left: !s.left });
+  else if (s.right) setUi({ right: false, rightAuto: s.rightAuto && !s.selection.ids.length });
+  else setUi({ right: true, rightAuto: true });
+}
+
+/** An icon of the left panel: opens it, or closes it when it is the one open. */
+export function toggleLeft(panel: LeftPanel): void {
+  const s = ui();
+  setUi({ left: !s.left || s.leftPanel !== panel, leftPanel: panel });
+}
 
 let toastN = 0;
 export function toast(text: string): void {

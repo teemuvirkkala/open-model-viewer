@@ -33,11 +33,15 @@ function fakeViewer() {
     fit: async () => {},
     select: async () => {},
     setVisible: async () => {},
+    setAside: () => {},
     ids: () => [],
     has: () => false,
     isVisible: () => true,
     onVisibility: () => {},
     onPick: () => {},
+    section: { clear: () => {} },
+    measure: {},
+    setTool: () => {},
   };
   return { v: v as unknown as Viewer, slots };
 }
@@ -64,7 +68,6 @@ function fakeEngine(
     tile: async () => new ArrayBuffer(64),
     pick: async () => null,
     index: (opts) => index(opts?.signal as AbortSignal),
-    properties: async () => [],
     tree: async () => null,
     storeys: async () => [],
     close: async () => {},

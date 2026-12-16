@@ -6,7 +6,7 @@
 //! inspector work the same for a 1 GB model as for a small one.
 //!
 //! This is a line-by-line port of `IfcLiteReader`: the same elements and fields, the same shared-set keys and
-//! synthetic sets (Type, Material, Classification, System/Group and their sets, Relations), the same unit conversion
+//! synthetic sets (Type, Material, Classification, System/Group and their sets, Relations), layers, the same unit conversion
 //! and FI_Järjestelmä system types, and the same JavaScript value rules (how IFClite's TS extractor shapes a STEP value,
 //! `String(number)`, `||` / `??`). Parity is tested: the expansion of this output equals the TS reader's index of the
 //! same file (packages/engine-ifclite/test/native-parity.test.ts, against fixtures this crate's tests keep current).
@@ -20,37 +20,55 @@
 //!   "strings": [..],                                   every text, once; everything below refers to it by index
 //!   "tree": [id, type, name, [children..]],
 //!   "props": [[name, value, unit, ..], ..]              prop lists, each distinct list once
-//!   "sets": [[name, kind, flags, props], ..]            flags: 1 fromType, 2 fromGroup; props indexes "props"
+//!   "sets": [[name, kind, flags, props], ..]            flags: 1 fromType, 2 fromGroup; props indexes "props"; after it, where
+//!                                                      there are any, [relations..] and [groups..]
 //!   "elements": [[id, cls, name, longName, objectType, typeName, storey|null,
-//!                 [attr props..], [sets..], [psets..], [systems..], [systemTypes..]], ..],
-//!   "elevations": [[storey, metres], ..] }
+//!                 [attr props..], [sets..], [psets..], [systems..], [systemTypes..], [layers..]?], ..],
+//!   "elevations": [[storey, metres], ..],
+//!   "hosts": [[element, relation, host], ..],
+//!   "header": { "author", "organization", "application", "time" },
+//!   "groups": [[name, code, type, [groups it is in..]], ..] }
 //! ```
 //! A prop is three slots: name (string index), value (string index, `[number]`, true/false or null) and unit
-//! (0 none, else 1-based into [`UNITS`]). `kind` indexes [`KINDS`].
+//! (0 none, else 1-based into [`UNITS`] and on from its end into the strings). `kind` indexes [`KINDS`].
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use ifc_lite_core::parser::header::{
+    MAX_HEADER_BYTES, Then, decode_opt_string, decode_string_list, extract_record_args, find_keyword_then,
+    split_top_level,
+};
 use ifc_lite_core::{
     AttrKind, AttributeValue, EntityDecoder, EntityIndex, IfcType, SchemaFamily, SchemaVersion,
     attribute_names_for_schema,
 };
 
 use crate::js::{decode_ifc, ifc_class_name, number_to_string};
-use crate::model::Model;
+use crate::model::{LAYERS, Model};
 
 /// Bumped whenever the output for the same file changes (a fix here or in reader.ts): cached indexes then miss.
 /// 2: every direct attribute from the schema, a set or system related twice counted once.
 /// 3: the sets of every system and group an element is in (merged by name), type classes in schema spelling.
 /// 4: the elements' hosts (covers, fills, nests, aggregates), the systems and groups above an element's own (their
 ///    names, their sets marked as theirs).
-pub const INDEX_FORMAT_VERSION: u32 = 4;
+/// 5: units: any SI prefix, conversion-based units (feet …), a property's own unit; a unit the model does not state is
+///    not guessed; masses in kg.
+/// 6: units: any SI or derived unit a property or quantity states as its own (flow, power, pressure …).
+/// 7: what the file's header says (`header`).
+/// 10: the systems and groups by themselves, with those they are in (`groups`).
+/// 11: the presentation layers an element is on.
+/// 12: every building element, also one the model places nowhere; nested elements under what they are nested in.
+/// 13: a system's or group's type: a system's FI_Järjestelmä "Järjestelmätyyppi", never NOTDEFINED or USERDEFINED;
+///     without one, a system's type is its FI_Järjestelmä name before its IFC name.
+pub const INDEX_FORMAT_VERSION: u32 = 13;
 /// The wire format's own version, which `expandIndex` (packages/core) reads.
 const WIRE_VERSION: u32 = 1;
 /// `SetKind` of packages/core, in the order the wire format numbers them.
 pub const KINDS: &[&str] = &["attr", "type", "material", "class", "system", "group", "rel", "pset", "qto"];
+/// The usual units; any other goes to the strings.
 pub const UNITS: &[&str] = &["m", "m²", "m³", "pcs", "kg", "s"];
 /// `VIAS` of packages/core: the relations from an element to a host, in the order the wire format numbers them.
 pub const VIAS: &[&str] = &["covers", "fills", "nests", "aggregates", "group"];
@@ -74,6 +92,13 @@ const SPATIAL: &[&str] = &[
     "IfcBuildingSection",
     "IfcMarineFacility",
     "IfcTunnel",
+    "IfcFacilityPartCommon",
+    "IfcBridgePart",
+    "IfcRoadPart",
+    "IfcRailwayPart",
+    "IfcMarinePart",
+    "IfcSpatialZone",
+    "IfcExternalSpatialElement",
 ];
 
 const K_TYPE: u8 = 1;
@@ -85,38 +110,209 @@ const K_REL: u8 = 6;
 const K_PSET: u8 = 7;
 const K_QTO: u8 = 8;
 
-const U_M: u8 = 1;
-const U_M2: u8 = 2;
-const U_M3: u8 = 3;
+const U_PCS: u32 = 4;
 
+/// The unit types whose project unit counts (reader.ts `UNIT_TYPES`). Every other figure needs a unit of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Dim {
+enum UnitType {
     Len,
     Area,
     Vol,
+    Mass,
+    Time,
 }
 
-/// reader.ts `QTO_UNIT`, in its key order (the first present value wins).
-const QTO_UNIT: &[(&str, u8, Option<Dim>)] = &[
-    ("AreaValue", U_M2, Some(Dim::Area)),
-    ("LengthValue", U_M, Some(Dim::Len)),
-    ("VolumeValue", U_M3, Some(Dim::Vol)),
-    ("CountValue", 4, None),
-    ("WeightValue", 5, None),
-    ("TimeValue", 6, None),
+impl UnitType {
+    fn from_ifc(name: &str) -> Option<Self> {
+        Some(match name {
+            "LENGTHUNIT" => Self::Len,
+            "AREAUNIT" => Self::Area,
+            "VOLUMEUNIT" => Self::Vol,
+            "MASSUNIT" => Self::Mass,
+            "TIMEUNIT" => Self::Time,
+            _ => return None,
+        })
+    }
+
+    /// Our unit of it, 1-based into [`UNITS`].
+    fn code(self) -> u32 {
+        match self {
+            Self::Len => 1,
+            Self::Area => 2,
+            Self::Vol => 3,
+            Self::Mass => 5,
+            Self::Time => U_SECOND,
+        }
+    }
+}
+
+const U_SECOND: u32 = 6;
+
+/// reader.ts `SI_UNITS`: IFC's SI units by name: the unit type it is of, the symbol, the symbol's power (a prefix is
+/// raised to it) and what is left of the power of ten (a gram is 10⁻³ kg).
+fn si_unit(name: &str) -> Option<(&'static str, &'static str, i32, i32)> {
+    Some(match name {
+        "METRE" => ("LENGTHUNIT", "m", 1, 0),
+        "SQUARE_METRE" => ("AREAUNIT", "m", 2, 0),
+        "CUBIC_METRE" => ("VOLUMEUNIT", "m", 3, 0),
+        "GRAM" => ("MASSUNIT", "kg", 1, -3),
+        "SECOND" => ("TIMEUNIT", "s", 1, 0),
+        "AMPERE" => ("ELECTRICCURRENTUNIT", "A", 1, 0),
+        "KELVIN" => ("THERMODYNAMICTEMPERATUREUNIT", "K", 1, 0),
+        "DEGREE_CELSIUS" => ("THERMODYNAMICTEMPERATUREUNIT", "°C", 1, 0),
+        "MOLE" => ("AMOUNTOFSUBSTANCEUNIT", "mol", 1, 0),
+        "CANDELA" => ("LUMINOUSINTENSITYUNIT", "cd", 1, 0),
+        "RADIAN" => ("PLANEANGLEUNIT", "rad", 1, 0),
+        "STERADIAN" => ("SOLIDANGLEUNIT", "sr", 1, 0),
+        "HERTZ" => ("FREQUENCYUNIT", "Hz", 1, 0),
+        "NEWTON" => ("FORCEUNIT", "N", 1, 0),
+        "PASCAL" => ("PRESSUREUNIT", "Pa", 1, 0),
+        "JOULE" => ("ENERGYUNIT", "J", 1, 0),
+        "WATT" => ("POWERUNIT", "W", 1, 0),
+        "COULOMB" => ("ELECTRICCHARGEUNIT", "C", 1, 0),
+        "VOLT" => ("ELECTRICVOLTAGEUNIT", "V", 1, 0),
+        "FARAD" => ("ELECTRICCAPACITANCEUNIT", "F", 1, 0),
+        "OHM" => ("ELECTRICRESISTANCEUNIT", "Ω", 1, 0),
+        "SIEMENS" => ("ELECTRICCONDUCTANCEUNIT", "S", 1, 0),
+        "WEBER" => ("MAGNETICFLUXUNIT", "Wb", 1, 0),
+        "TESLA" => ("MAGNETICFLUXDENSITYUNIT", "T", 1, 0),
+        "HENRY" => ("INDUCTANCEUNIT", "H", 1, 0),
+        "LUMEN" => ("LUMINOUSFLUXUNIT", "lm", 1, 0),
+        "LUX" => ("ILLUMINANCEUNIT", "lx", 1, 0),
+        "BECQUEREL" => ("RADIOACTIVITYUNIT", "Bq", 1, 0),
+        "GRAY" => ("ABSORBEDDOSEUNIT", "Gy", 1, 0),
+        "SIEVERT" => ("DOSEEQUIVALENTUNIT", "Sv", 1, 0),
+        _ => return None,
+    })
+}
+
+/// reader.ts `SYMBOLS`: the order of the symbols in a derived unit's label.
+const SYMBOLS: &[&str] = &[
+    "W", "J", "N", "Pa", "kg", "mol", "A", "V", "C", "F", "Ω", "S", "Wb", "T", "H", "cd", "lm", "lx", "Hz", "Bq", "Gy",
+    "Sv", "m", "s", "K", "rad", "sr",
 ];
 
-/// reader.ts `MEASURE`: measures in property sets converted like quantities.
-fn measure_unit(type_name: &str) -> Option<(u8, Dim)> {
+const TEMPERATURE: &str = "THERMODYNAMICTEMPERATUREUNIT";
+
+/// A unit the model states: one of it is `num` / `den` × 10^`exp` of the product of `symbols` to their powers; `ty` is
+/// IFC's unit type, of a derived unit "" (reader.ts `Scale`).
+struct Scale {
+    ty: &'static str,
+    symbols: HashMap<&'static str, i32>,
+    num: f64,
+    den: f64,
+    exp: i32,
+}
+
+/// The unit of a figure (its code in the output) and how to get there (reader.ts `Unit`).
+#[derive(Clone, Copy)]
+struct Unit {
+    code: u32,
+    num: f64,
+    den: f64,
+    exp: i32,
+}
+
+/// reader.ts `unitLabel`: the label of symbols to their powers: m³/s, W/(m²·K), 1/s.
+fn unit_label(symbols: &HashMap<&'static str, i32>) -> String {
+    let part = |sign: i32| -> Vec<String> {
+        let power = |p: i32| {
+            let digits = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+            p.to_string().bytes().map(|d| digits[usize::from(d - b'0')]).collect::<String>()
+        };
+        SYMBOLS
+            .iter()
+            .filter_map(|s| match symbols.get(s).copied().unwrap_or(0) * sign {
+                1 => Some((*s).to_string()),
+                p if p > 1 => Some(format!("{s}{}", power(p))),
+                _ => None,
+            })
+            .collect()
+    };
+    let (up, down) = (part(1).join("·"), part(-1));
+    match down.len() {
+        0 => up,
+        n => {
+            let up = if up.is_empty() { "1" } else { &up };
+            if n > 1 { format!("{up}/({})", down.join("·")) } else { format!("{up}/{}", down[0]) }
+        }
+    }
+}
+
+/// A figure to 12 significant digits (JavaScript's `toPrecision(12)`).
+fn clean(v: V) -> V {
+    match v {
+        V::Num(n) => V::Num(format!("{n:.11e}").parse().unwrap_or(n)),
+        v => v,
+    }
+}
+
+/// `x` × 10^`e`. Divided by 1000, not multiplied by 0.001: 102 mm is 0.102 m, not 0.10200000000000001.
+fn scaled(x: f64, e: i32) -> f64 {
+    if e < 0 { x / pow10(-e) } else { x * pow10(e) }
+}
+
+/// SI prefixes as powers of ten (reader.ts `PREFIX`).
+fn prefix_exp(prefix: &str) -> Option<i32> {
+    Some(match prefix {
+        "EXA" => 18,
+        "PETA" => 15,
+        "TERA" => 12,
+        "GIGA" => 9,
+        "MEGA" => 6,
+        "KILO" => 3,
+        "HECTO" => 2,
+        "DECA" => 1,
+        "DECI" => -1,
+        "CENTI" => -2,
+        "MILLI" => -3,
+        "MICRO" => -6,
+        "NANO" => -9,
+        "PICO" => -12,
+        "FEMTO" => -15,
+        "ATTO" => -18,
+        _ => return None,
+    })
+}
+
+/// 10^e exactly as JavaScript's `Number("1e…")` reads it.
+fn pow10(e: i32) -> f64 {
+    format!("1e{e}").parse().unwrap_or(f64::NAN)
+}
+
+/// What a quantity's value attribute is: a measure of a unit type, a count in pcs, a bare number.
+#[derive(Clone, Copy)]
+enum Quantity {
+    Measure(UnitType),
+    Count,
+    Number,
+}
+
+/// reader.ts `QTO_TYPE`, in its key order (the first present value wins).
+const QTO_TYPE: &[(&str, Quantity)] = &[
+    ("AreaValue", Quantity::Measure(UnitType::Area)),
+    ("LengthValue", Quantity::Measure(UnitType::Len)),
+    ("VolumeValue", Quantity::Measure(UnitType::Vol)),
+    ("CountValue", Quantity::Count),
+    ("WeightValue", Quantity::Measure(UnitType::Mass)),
+    ("TimeValue", Quantity::Measure(UnitType::Time)),
+    ("NumberValue", Quantity::Number),
+];
+
+/// reader.ts `MEASURE`: the measure types converted like quantities.
+fn measure_type(type_name: &str) -> Option<UnitType> {
     match type_name {
-        "IFCLENGTHMEASURE" | "IFCPOSITIVELENGTHMEASURE" | "IFCNONNEGATIVELENGTHMEASURE" => Some((U_M, Dim::Len)),
-        "IFCAREAMEASURE" => Some((U_M2, Dim::Area)),
-        "IFCVOLUMEMEASURE" => Some((U_M3, Dim::Vol)),
+        "IFCLENGTHMEASURE" | "IFCPOSITIVELENGTHMEASURE" | "IFCNONNEGATIVELENGTHMEASURE" => Some(UnitType::Len),
+        "IFCAREAMEASURE" => Some(UnitType::Area),
+        "IFCVOLUMEMEASURE" => Some(UnitType::Vol),
         _ => None,
     }
 }
 
 const SYSTEM_TYPE_PROPS: &[&str] = &["järjestelmätyyppi", "systemtype", "system type"];
+/// FI_Järjestelmä's name of a system ("06 Järjestelmän nimi"): its type where the model gives no other, before an IFC
+/// name that is often only its code (LSI001). reader.ts `SYSTEM_NAME_PROPS`.
+const SYSTEM_NAME_PROPS: &[&str] = &["järjestelmän nimi"];
 
 /// The direct attributes of objects and types (IfcObjectDefinition and below) declared as a length, area or volume
 /// measure in IFC2X3, IFC4 or IFC4X3. reader.ts reads an attribute's declared type from IFClite's TS schema tables; the
@@ -170,7 +366,7 @@ struct AttrSort {
     reference: bool,
     select: bool,
     boolean: bool,
-    measure: Option<(u8, Dim)>,
+    measure: Option<UnitType>,
 }
 
 /// A value as reader.ts's `val` returns it.
@@ -300,6 +496,10 @@ fn typed(name: &str, inner: &AttributeValue) -> V {
             _ => V::Null,
         };
     }
+    // texts are texts, even one that looks like an enumeration (".A.")
+    if matches!(name, "IFCLABEL" | "IFCTEXT" | "IFCIDENTIFIER") && matches!(inner, AttributeValue::String(_)) {
+        return val(Some(inner), false);
+    }
     let as_text = match inner {
         AttributeValue::Enum(e) => Some(format!(".{}.", bare_enum(e))),
         AttributeValue::String(s) => Some(s.clone()),
@@ -316,6 +516,43 @@ fn text(a: Option<&AttributeValue>) -> String {
     match val(a, true) {
         V::Null => String::new(),
         v => v.js_string(),
+    }
+}
+
+/// reader.ts `isPlacedProductType`: a class whose every instance is in the model's structure, wherever the model places
+/// it: building elements and the spatial structure, not openings nor virtual elements.
+pub fn placed(kw: &str) -> bool {
+    subtype(kw, &["IfcSpatialStructureElement"])
+        || (subtype(kw, &["IfcElement"]) && !subtype(kw, &["IfcFeatureElement", "IfcVirtualElement"]))
+}
+
+/// Whether a class is one of these or below one, by the newest schema that has it (as IFClite's union of schemas in TS).
+fn subtype(kw: &str, of: &[&str]) -> bool {
+    let info = |name: &str| {
+        [SchemaVersion::Ifc4x3, SchemaVersion::Ifc4, SchemaVersion::Ifc2x3].iter().find_map(|v| v.entity_info(name))
+    };
+    let upper = kw.to_ascii_uppercase();
+    // drafts of IFC4.3 in real files, which no schema table has (the parser's ENTITY_NAME_ALIASES)
+    let mut cur = info(match upper.as_str() {
+        "IFCSOLIDSTRATUM" | "IFCVOIDSTRATUM" | "IFCWATERSTRATUM" => "IFCGEOTECHNICALSTRATUM",
+        k => k,
+    });
+    while let Some(i) = cur {
+        if of.iter().any(|o| o.eq_ignore_ascii_case(i.name)) {
+            return true;
+        }
+        cur = i.parent.and_then(info);
+    }
+    false
+}
+
+/// An object and everything under it, those already there left alone.
+fn reach(from: u32, children: &HashMap<u32, Vec<u32>>, out: &mut HashSet<u32>) {
+    let mut todo = vec![from];
+    while let Some(id) = todo.pop() {
+        if out.insert(id) {
+            todo.extend(children.get(&id).into_iter().flatten());
+        }
     }
 }
 
@@ -405,7 +642,7 @@ enum Out {
 struct P {
     name: u32,
     value: Out,
-    unit: u8,
+    unit: u32,
 }
 
 /// Exact identity of a prop, for storing equal prop lists once (numbers by their bits).
@@ -457,6 +694,17 @@ enum Key {
     Set(u32, bool),
     Up(u8, u32),
 }
+
+/// `GroupData` of packages/core: a system or group, its texts as string indexes, the groups it is in by their places.
+struct Group {
+    name: u32,
+    code: u32,
+    ty: u32,
+    up: Vec<usize>,
+}
+
+/// The places of a System or Group set's systems or groups among the [`Group`]s, by set.
+type SetGroups = HashMap<usize, Vec<usize>>;
 
 struct Node {
     id: u32,
@@ -510,7 +758,7 @@ pub fn build(model: &Model, status: &IndexStatus) -> Result<(Vec<u8>, IndexCount
     let index = model.index().map_err(IndexError::Failed)?;
     status.set(0.3);
     let bytes = model.bytes();
-    let mut r = Reader::new(bytes, index.spans.clone(), &index.by_type, status);
+    let mut r = Reader::new(bytes, index.spans.clone(), &index.by_type, &index.placed, status);
     r.read()
 }
 
@@ -533,12 +781,15 @@ struct Reader<'a> {
     spans: Arc<EntityIndex>,
     decoder: EntityDecoder<'a>,
     by_type: &'a HashMap<&'static str, Vec<u32>>,
+    placed: &'a [u32],
     status: &'a IndexStatus,
     schema: String,
     names: HashMap<String, &'static [&'static str]>,
     attr_sorts: HashMap<(String, &'static str), AttrSort>,
     class_names: HashMap<String, u32>,
-    scale: [f64; 3],
+    /// The project's units by type; one it does not state (or states as something unknown) is None.
+    units: [Option<Unit>; 5],
+    own_units: HashMap<u32, Option<Unit>>,
     defs: HashMap<u32, Vec<(u32, bool)>>,
     type_of: HashMap<u32, u32>,
     material_of: HashMap<u32, u32>,
@@ -548,6 +799,9 @@ struct Reader<'a> {
     covered_by: HashMap<u32, u32>,
     /// [element, relation, host] candidates; `hosts` keeps those whose two ends are elements of the index.
     host_links: Vec<(u32, u8, u32)>,
+    /// The names of the layers a representation or an item of one is assigned to.
+    layer_names: HashMap<u32, Vec<u32>>,
+    drawn_layers: HashMap<u32, Vec<u32>>,
     pset_cache: HashMap<u32, Option<Rc<Set>>>,
     system_type_cache: HashMap<u32, String>,
     name_cache: HashMap<u32, String>,
@@ -566,6 +820,7 @@ impl<'a> Reader<'a> {
         bytes: &'a [u8],
         spans: Arc<EntityIndex>,
         by_type: &'a HashMap<&'static str, Vec<u32>>,
+        placed: &'a [u32],
         status: &'a IndexStatus,
     ) -> Self {
         let schema = SchemaFamily::detect(bytes).map_or("IFC4", SchemaFamily::as_str).to_string();
@@ -575,12 +830,14 @@ impl<'a> Reader<'a> {
             spans,
             decoder,
             by_type,
+            placed,
             status,
             schema,
             names: HashMap::new(),
             attr_sorts: HashMap::new(),
             class_names: HashMap::new(),
-            scale: [1.0; 3],
+            units: [None; 5],
+            own_units: HashMap::new(),
             defs: HashMap::new(),
             type_of: HashMap::new(),
             material_of: HashMap::new(),
@@ -589,6 +846,8 @@ impl<'a> Reader<'a> {
             coverings_of: HashMap::new(),
             covered_by: HashMap::new(),
             host_links: Vec::new(),
+            layer_names: HashMap::new(),
+            drawn_layers: HashMap::new(),
             pset_cache: HashMap::new(),
             system_type_cache: HashMap::new(),
             name_cache: HashMap::new(),
@@ -635,7 +894,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn prop(&mut self, name: &str, value: &V, unit: u8) -> P {
+    fn prop(&mut self, name: &str, value: &V, unit: u32) -> P {
         P { name: self.s(name), value: self.out(value), unit }
     }
 
@@ -716,8 +975,124 @@ impl<'a> Reader<'a> {
         n
     }
 
-    fn metric(&self, v: f64, dim: Dim) -> f64 {
-        v * self.scale[dim as usize]
+    /// A unit's code in the output: 1-based into [`UNITS`], on from its end into the strings.
+    fn unit_code(&mut self, label: &str) -> u32 {
+        match UNITS.iter().position(|u| *u == label) {
+            Some(i) => i as u32 + 1,
+            None => self.s(label) + 1 + UNITS.len() as u32,
+        }
+    }
+
+    fn unit_label(&self, code: u32) -> &str {
+        let i = code as usize - 1;
+        UNITS.get(i).copied().unwrap_or_else(|| &self.strings[i - UNITS.len()])
+    }
+
+    /// reader.ts `metric`: a figure in SI units, with its unit: by the unit its property states (`own`), else for a
+    /// length, area, volume, mass or time by the project's. A unit the model does not state is never guessed.
+    /// `temperature`: the figure is an absolute temperature, not a difference.
+    fn metric(&mut self, v: f64, ty: Option<UnitType>, own: Option<u32>, temperature: bool) -> (f64, u32) {
+        let u = match own {
+            // a property's own unit also says what a bare number is; a time's only where it is a time already
+            Some(id) => self.own_unit(id).filter(|u| match ty {
+                Some(t) => u.code == t.code(),
+                None => u.code != U_SECOND,
+            }),
+            None => ty.and_then(|t| self.units[t as usize]),
+        };
+        let Some(u) = u.filter(|u| u.code != U_SECOND || (u.num == 1.0 && u.den == 1.0 && u.exp == 0)) else {
+            return (v, 0);
+        };
+        let si = scaled(v * u.num / u.den, u.exp);
+        if temperature && u.code == self.unit_code("K") {
+            return (si - 273.15, self.unit_code("°C"));
+        }
+        (si, u.code)
+    }
+
+    /// reader.ts `ownUnit`: the unit a property states, or None when there is no telling what its figures are in SI
+    /// units.
+    fn own_unit(&mut self, id: u32) -> Option<Unit> {
+        if let Some(u) = self.own_units.get(&id) {
+            return *u;
+        }
+        let u = self.read_own_unit(id);
+        self.own_units.insert(id, u);
+        u
+    }
+
+    fn read_own_unit(&mut self, id: u32) -> Option<Unit> {
+        let s = self.unit_scale(id, 0)?;
+        let label = if s.symbols.get("°C") == Some(&1) { "°C".to_string() } else { unit_label(&s.symbols) };
+        // no unit left (m/m), or a temperature scale whose zero is not stated (a degree Fahrenheit)
+        if label.is_empty() || (label == "K" && s.ty.is_empty()) {
+            return None;
+        }
+        if s.ty == TEMPERATURE && self.kw(id) != "IFCSIUNIT" {
+            return None;
+        }
+        if label != "rad" {
+            return Some(Unit { code: self.unit_code(&label), num: s.num, den: s.den, exp: s.exp });
+        }
+        // angles in degrees; a degree is one, however many digits of π / 180 the model gives it
+        let deg = 180.0 / std::f64::consts::PI;
+        let code = self.unit_code("°");
+        if (scaled(s.num / s.den * deg, s.exp) - 1.0).abs() < 1e-6 {
+            return Some(Unit { code, num: 1.0, den: 1.0, exp: 0 });
+        }
+        Some(Unit { code, num: s.num * deg, den: s.den, exp: s.exp })
+    }
+
+    /// reader.ts `unitScale`: what a unit entity is in SI units.
+    fn unit_scale(&mut self, id: u32, depth: u32) -> Option<Scale> {
+        let l = self.line(id)?;
+        if depth > 4 {
+            return None;
+        }
+        let kind = self.kw(id);
+        if kind == "IFCDERIVEDUNIT" {
+            return self.derived_scale(&refs(l.get("Elements")), depth);
+        }
+        let ty = text(l.get("UnitType"));
+        if kind == "IFCSIUNIT" {
+            let (si_type, symbol, power, base) = si_unit(&text(l.get("Name"))).filter(|u| u.0 == ty)?;
+            let prefix = text(l.get("Prefix"));
+            let e = if prefix.is_empty() { 0 } else { prefix_exp(&prefix)? };
+            let symbols = HashMap::from([(symbol, power)]);
+            return Some(Scale { ty: si_type, symbols, num: 1.0, den: 1.0, exp: e * power + base });
+        }
+        if kind != "IFCCONVERSIONBASEDUNIT" {
+            return None;
+        }
+        let m = self.line(ref_(l.get("ConversionFactor"))?)?;
+        let V::Num(factor) = val(m.get("ValueComponent"), true) else { return None };
+        let s = self.unit_scale(ref_(m.get("UnitComponent"))?, depth + 1)?;
+        (factor > 0.0 && s.ty == ty && !ty.is_empty()).then_some(Scale { num: factor * s.num, ..s })
+    }
+
+    fn derived_scale(&mut self, elements: &[u32], depth: u32) -> Option<Scale> {
+        let mut out = Scale { ty: "", symbols: HashMap::new(), num: 1.0, den: 1.0, exp: 0 };
+        for &e in elements {
+            let l = self.line(e)?;
+            let V::Num(n) = val(l.get("Exponent"), true) else { return None };
+            let s = self.unit_scale(ref_(l.get("Unit"))?, depth + 1).filter(|s| !s.ty.is_empty())?;
+            if n.fract() != 0.0 || n.abs() > 9.0 {
+                return None;
+            }
+            let n = n as i32;
+            for (symbol, p) in s.symbols {
+                // a degree of difference
+                *out.symbols.entry(if symbol == "°C" { "K" } else { symbol }).or_default() += p * n;
+            }
+            for _ in 0..n.abs() {
+                out.num *= if n > 0 { s.num } else { s.den };
+                out.den *= if n > 0 { s.den } else { s.num };
+            }
+            out.exp += s.exp * n;
+        }
+        // powers of ten and factors a float holds
+        let ok = out.exp.abs() <= 300 && [out.num, out.den].iter().all(|x| *x > 1e-300 && *x < 1e300);
+        (!elements.is_empty() && ok).then_some(out)
     }
 
     fn read(&mut self) -> Result<(Vec<u8>, IndexCounts), IndexError> {
@@ -760,12 +1135,13 @@ impl<'a> Reader<'a> {
             if cls == storey_cls {
                 let l = self.line(id);
                 if let V::Num(v) = val(get(l.as_ref(), "Elevation"), true) {
-                    elevations.push((id, self.metric(v, Dim::Len)));
+                    elevations.push((id, self.metric(v, Some(UnitType::Len), None, false).0));
                 }
             }
         }
         elevations.sort_by_key(|e| e.0);
         elevations.dedup_by_key(|e| e.0);
+        let (groups, set_groups) = self.groups();
         let counts = IndexCounts {
             elements: count,
             sets: self.sets.len(),
@@ -773,7 +1149,7 @@ impl<'a> Reader<'a> {
             prop_lists: self.lists.len(),
         };
         let hosts = self.hosts(&order);
-        let out = self.write(&tree, &elements, &elevations, &hosts);
+        let out = self.write(&tree, &elements, &elevations, &hosts, &groups, &set_groups);
         self.status.set(1.0);
         Ok((out, counts))
     }
@@ -783,36 +1159,13 @@ impl<'a> Reader<'a> {
         let pl = self.line(proj);
         let Some(ua) = ref_(get(pl.as_ref(), "UnitsInContext")) else { return };
         let ul = self.line(ua);
-        let (mut len, mut area, mut vol) = (None, None, None);
         for u in refs(get(ul.as_ref(), "Units")) {
-            let l = self.line(u);
-            if self.kw(u) != "IFCSIUNIT" {
-                continue;
-            }
-            let p = if truthy(get(l.as_ref(), "Prefix")) {
-                match val(get(l.as_ref(), "Prefix"), true) {
-                    V::Str(s) => match s.as_str() {
-                        "MILLI" => 1e-3,
-                        "CENTI" => 1e-2,
-                        "DECI" => 1e-1,
-                        "KILO" => 1e3,
-                        _ => 1.0,
-                    },
-                    _ => 1.0,
-                }
-            } else {
-                1.0
-            };
-            match val(get(l.as_ref(), "UnitType"), true) {
-                V::Str(t) if t == "LENGTHUNIT" => len = Some(p),
-                V::Str(t) if t == "AREAUNIT" => area = Some(p * p),
-                V::Str(t) if t == "VOLUMEUNIT" => vol = Some(p * p * p),
-                _ => {}
+            if let Some(s) = self.unit_scale(u, 0)
+                && let Some(ty) = UnitType::from_ifc(s.ty)
+            {
+                self.units[ty as usize] = Some(Unit { code: ty.code(), num: s.num, den: s.den, exp: s.exp });
             }
         }
-        // an area or volume unit the model does not state follows its length unit
-        let len = len.unwrap_or(1.0);
-        self.scale = [len, area.unwrap_or(len * len), vol.unwrap_or(len * len * len)];
     }
 
     fn index_relations(&mut self) {
@@ -920,35 +1273,93 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        for ty in LAYERS {
+            for &r in self.ids(ty) {
+                let l = self.line(r);
+                let name = text(get(l.as_ref(), "Name"));
+                if name.is_empty() {
+                    continue;
+                }
+                let name = self.s(&name);
+                for o in refs(get(l.as_ref(), "AssignedItems")) {
+                    push(&mut self.layer_names, o, name);
+                }
+            }
+        }
+    }
+
+    /// Whether a record is of a class of building elements.
+    fn is_building(&self, id: u32) -> bool {
+        self.placed.binary_search(&id).is_ok() && !subtype(&self.kw(id), &["IfcSpatialStructureElement"])
     }
 
     fn spatial_tree(&mut self, parents: &mut HashMap<u32, u32>) -> Result<Node, IndexError> {
         let Some(&proj) = self.ids("IFCPROJECT").first() else {
             return Err(IndexError::Failed("The file has no IfcProject".into()));
         };
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut add = |p: u32, c: u32| {
-            if parents.contains_key(&c) {
-                return; // first parent wins
-            }
-            parents.insert(c, p);
-            children.entry(p).or_default().push(c);
-        };
-        for &r in self.ids("IFCRELAGGREGATES") {
-            let l = self.line(r);
-            if let Some(p) = ref_(get(l.as_ref(), "RelatingObject")) {
-                for c in refs(get(l.as_ref(), "RelatedObjects")) {
-                    add(p, c);
+        // what each object may be under, the best first: the whole it is a part of, the spatial element containing it,
+        // what it is nested in (building elements only: a port is no part)
+        let mut links: Vec<(u32, u32)> = Vec::new();
+        for (rel, parent, kids) in [
+            ("IFCRELAGGREGATES", "RelatingObject", "RelatedObjects"),
+            ("IFCRELCONTAINEDINSPATIALSTRUCTURE", "RelatingStructure", "RelatedElements"),
+            ("IFCRELNESTS", "RelatingObject", "RelatedObjects"),
+        ] {
+            for &r in self.ids(rel) {
+                let l = self.line(r);
+                let Some(p) = ref_(get(l.as_ref(), parent)) else { continue };
+                for c in refs(get(l.as_ref(), kids)) {
+                    if p != c && self.exists(p) && self.exists(c) && (rel != "IFCRELNESTS" || self.is_building(c)) {
+                        links.push((p, c));
+                    }
                 }
             }
         }
-        for &r in self.ids("IFCRELCONTAINEDINSPATIALSTRUCTURE") {
-            let l = self.line(r);
-            if let Some(p) = ref_(get(l.as_ref(), "RelatingStructure")) {
-                for c in refs(get(l.as_ref(), "RelatedElements")) {
-                    add(p, c);
-                }
+        let mut below: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(p, c) in &links {
+            below.entry(p).or_default().push(c);
+        }
+        let mut leads = HashSet::new();
+        reach(proj, &below, &mut leads);
+        // the first parent that leads to the project, else the first (a malformed model can give several)
+        for &(p, c) in &links {
+            if leads.contains(&p) {
+                parents.entry(c).or_insert(p);
             }
+        }
+        for &(p, c) in &links {
+            parents.entry(c).or_insert(p);
+        }
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut set = HashSet::new();
+        for &(p, c) in &links {
+            if parents.get(&c) == Some(&p) && set.insert(c) {
+                children.entry(p).or_default().push(c);
+            }
+        }
+        // a building element the model places nowhere is still one: it, or the topmost one it is part of, under the
+        // project
+        let mut reached = HashSet::new();
+        reach(proj, &children, &mut reached);
+        for &id in self.placed {
+            if reached.contains(&id) {
+                continue;
+            }
+            let mut top = id;
+            let mut way = HashSet::new();
+            let mut cur = Some(id);
+            while let Some(c) = cur {
+                if !way.insert(c) {
+                    break;
+                }
+                if self.placed.binary_search(&c).is_ok() {
+                    top = c;
+                }
+                cur = parents.get(&c).copied();
+            }
+            parents.insert(top, proj);
+            children.entry(proj).or_default().push(top);
+            reach(top, &children, &mut reached);
         }
         let mut seen = HashSet::new();
         Ok(self.node(proj, &children, &mut seen))
@@ -1118,6 +1529,7 @@ impl<'a> Reader<'a> {
             };
             own.push(self.add(s));
         }
+        let layers = self.on_layers(l.as_ref());
         let mut psets = Vec::new();
         for (d, from_type) in self.defs.get(&id).cloned().unwrap_or_default() {
             if let Some(ps) = self.read_set(d) {
@@ -1174,6 +1586,10 @@ impl<'a> Reader<'a> {
         write_list(out, system_names.iter().copied());
         out.push(b',');
         write_list(out, system_types.iter().copied());
+        if !layers.is_empty() {
+            out.push(b',');
+            write_list(out, layers.iter().copied());
+        }
         out.push(b']');
     }
 
@@ -1214,9 +1630,9 @@ impl<'a> Reader<'a> {
                 continue;
             }
             match (v, k.measure) {
-                (V::Num(n), Some((unit, dim))) => {
-                    let m = V::Num(self.metric(n, dim));
-                    out.push(self.prop(name, &m, unit));
+                (V::Num(n), Some(ty)) => {
+                    let (m, unit) = self.metric(n, Some(ty), None, false);
+                    out.push(self.prop(name, &V::Num(m), unit));
                 }
                 (v, _) => out.push(self.prop(name, &v, 0)),
             }
@@ -1238,10 +1654,53 @@ impl<'a> Reader<'a> {
             reference: matches!(kind, Some(AttrKind::Ref | AttrKind::RefList)),
             select: matches!(kind, Some(AttrKind::Select)),
             boolean: matches!(kind, Some(AttrKind::Logical)),
-            measure: MEASURE_ATTRS.iter().find(|(n, _)| *n == name).and_then(|(_, t)| measure_unit(t)),
+            measure: MEASURE_ATTRS.iter().find(|(n, _)| *n == name).and_then(|(_, t)| measure_type(t)),
         };
         self.attr_sorts.insert((kw.to_string(), name), k);
         k
+    }
+
+    /// reader.ts `onLayers`: the names of the layers an element is on, each once, in order: those of its representations.
+    fn on_layers(&mut self, l: Option<&Line>) -> Vec<u32> {
+        if self.layer_names.is_empty() {
+            return Vec::new();
+        }
+        let shape = self.line_of(ref_(get(l, "Representation")));
+        let mut out = Vec::new();
+        for r in refs(get(shape.as_ref(), "Representations")) {
+            let some = self.layers_of(r);
+            add_new(&mut out, &some);
+        }
+        // as JavaScript sorts texts: by UTF-16 code units
+        out.sort_by(|&a, &b| self.strings[a as usize].encode_utf16().cmp(self.strings[b as usize].encode_utf16()));
+        out
+    }
+
+    /// reader.ts `layersOf`: the layers of a representation: its own, its items', and those of the shared
+    /// representations its items draw.
+    fn layers_of(&mut self, rep: u32) -> Vec<u32> {
+        if let Some(known) = self.drawn_layers.get(&rep) {
+            return known.clone();
+        }
+        let mut out = self.layer_names.get(&rep).cloned().unwrap_or_default();
+        let l = self.line(rep);
+        for item in refs(get(l.as_ref(), "Items")) {
+            if let Some(some) = self.layer_names.get(&item) {
+                add_new(&mut out, some);
+            }
+            if self.kw(item) != "IFCMAPPEDITEM" {
+                continue;
+            }
+            let il = self.line(item);
+            let map = self.line_of(ref_(get(il.as_ref(), "MappingSource")));
+            if let Some(drawn) = ref_(get(map.as_ref(), "MappedRepresentation")) {
+                self.drawn_layers.insert(rep, out.clone()); // a loop in a malformed model ends here
+                let some = self.layers_of(drawn);
+                add_new(&mut out, &some);
+            }
+        }
+        self.drawn_layers.insert(rep, out.clone());
+        out
     }
 
     fn type_set(&mut self, t: u32) -> Set {
@@ -1391,6 +1850,44 @@ impl<'a> Reader<'a> {
         out
     }
 
+    /// The systems and groups of the System and Group sets, then those they are in in turn, each once; and which of
+    /// them each set is of. reader.ts `groups`.
+    fn groups(&mut self) -> (Vec<Group>, SetGroups) {
+        fn at(g: u32, ids: &mut Vec<u32>, places: &mut HashMap<u32, usize>) -> usize {
+            *places.entry(g).or_insert_with(|| {
+                ids.push(g);
+                ids.len() - 1
+            })
+        }
+        // in the order of the sets, as reader.ts meets them
+        let mut sets: Vec<(usize, Vec<u32>)> = self
+            .set_index
+            .iter()
+            .filter_map(|(k, &i)| match k {
+                Key::System(gs) | Key::Group(gs) => Some((i, gs.clone())),
+                _ => None,
+            })
+            .collect();
+        sets.sort_unstable();
+        let (mut ids, mut places) = (Vec::new(), HashMap::new());
+        let set_groups = sets
+            .into_iter()
+            .map(|(i, gs)| (i, gs.into_iter().map(|g| at(g, &mut ids, &mut places)).collect()))
+            .collect();
+        let mut out = Vec::new();
+        while let Some(&g) = ids.get(out.len()) {
+            let l = self.line(g);
+            let or = |a: String, b: &str| if a.is_empty() { text(get(l.as_ref(), b)) } else { a };
+            let name = text(get(l.as_ref(), "Name"));
+            let code = or(text(get(l.as_ref(), "LongName")), "Description");
+            let ty = self.declared_type(g);
+            let up = self.groups_of.get(&g).map(Vec::as_slice).unwrap_or_default();
+            let up = up.iter().map(|&a| at(a, &mut ids, &mut places)).collect();
+            out.push(Group { name: self.s(&name), code: self.s(&code), ty: self.s(&ty), up });
+        }
+        (out, set_groups)
+    }
+
     fn group_set(&mut self, kind: u8, gs: &[u32]) -> Set {
         let mut cols: [Vec<V>; 5] = Default::default();
         for &g in gs {
@@ -1398,7 +1895,8 @@ impl<'a> Reader<'a> {
             let or = |a: V, b: V| if a == V::Null { b } else { a };
             cols[0].push(V::Str(self.name(g)));
             cols[1].push(or(val(get(l.as_ref(), "LongName"), true), val(get(l.as_ref(), "Description"), true)));
-            cols[2].push(or(val(get(l.as_ref(), "PredefinedType"), true), val(get(l.as_ref(), "ObjectType"), true)));
+            let ty = self.declared_type(g);
+            cols[2].push(if ty.is_empty() { V::Null } else { V::Str(ty) });
             cols[3].push(V::Str(self.class_text(g)));
             // the systems and groups it is in in turn, nearest first
             let names: Vec<String> =
@@ -1416,32 +1914,61 @@ impl<'a> Reader<'a> {
         Set { name, kind, from_type: false, from_group: false, up: 0, props: self.pool(props) }
     }
 
-    /// FI_Järjestelmä's "Järjestelmätyyppi" (Tuloilma …), else its PredefinedType or ObjectType, else its name
-    /// without a code in brackets.
-    fn system_type(&mut self, g: u32) -> String {
-        if let Some(t) = self.system_type_cache.get(&g) {
-            return t.clone();
-        }
-        let mut t = String::new();
+    /// A system's FI_Järjestelmä "Järjestelmätyyppi" (Tuloilma …), or "". reader.ts `fiSystemType`.
+    fn fi_system_type(&mut self, g: u32) -> String {
+        self.fi_system_prop(g, SYSTEM_TYPE_PROPS)
+    }
+
+    /// The first of these FI_Järjestelmä properties a system has a value of, or "".
+    fn fi_system_prop(&mut self, g: u32, names: &[&str]) -> String {
         for (d, _) in self.defs.get(&g).cloned().unwrap_or_default() {
             let Some(ps) = self.read_set(d) else { continue };
             let list = self.lists[ps.props as usize].clone();
             let hit = list.iter().find(|p| {
                 let name = &self.strings[p.name as usize];
-                SYSTEM_TYPE_PROPS.contains(&bare_prop_name(name).as_str())
+                names.contains(&bare_prop_name(name).as_str())
             });
             if let Some(p) = hit
                 && let Some(v) = self.out_text(p.value)
             {
-                t = v;
-                break;
+                return v;
             }
         }
+        String::new()
+    }
+
+    /// A system's or group's type as the model says it: a system's FI_Järjestelmä "Järjestelmätyyppi", else its
+    /// PredefinedType where that says something (not NOTDEFINED or USERDEFINED), else its ObjectType; or "".
+    /// reader.ts `declaredType`.
+    fn declared_type(&mut self, g: u32) -> String {
+        let t = if self.is_system(g) { self.fi_system_type(g) } else { String::new() };
+        if !t.is_empty() {
+            return t;
+        }
+        let l = self.line(g);
+        let pre = text(get(l.as_ref(), "PredefinedType"));
+        if matches!(pre.as_str(), "" | "NOTDEFINED" | "USERDEFINED") {
+            text(get(l.as_ref(), "ObjectType"))
+        } else {
+            pre
+        }
+    }
+
+    /// FI_Järjestelmä's "Järjestelmätyyppi" (Tuloilma …), else its PredefinedType or ObjectType, else its FI_Järjestelmä
+    /// name ("06 Järjestelmän nimi"), else its name; without a code in brackets.
+    fn system_type(&mut self, g: u32) -> String {
+        if let Some(t) = self.system_type_cache.get(&g) {
+            return t.clone();
+        }
+        let mut t = self.fi_system_type(g);
         if t.is_empty() {
             let l = self.line(g);
             let pre = val(get(l.as_ref(), "PredefinedType"), true);
             let pre_ok = pre.truthy() && !matches!(&pre, V::Str(s) if s == "NOTDEFINED" || s == "USERDEFINED");
             t = if pre_ok { pre.js_string() } else { text(get(l.as_ref(), "ObjectType")) };
+            if t.is_empty() {
+                t = strip_bracket_code(&self.fi_system_prop(g, SYSTEM_NAME_PROPS));
+            }
             if t.is_empty() {
                 t = strip_bracket_code(&self.name(g));
             }
@@ -1468,7 +1995,7 @@ impl<'a> Reader<'a> {
         let l = self.line(id);
         let kind = self.kw(id);
         let mut names: Vec<String> = Vec::new();
-        let mut props: Vec<(String, V, u8)> = Vec::new();
+        let mut props: Vec<(String, V, u32)> = Vec::new();
         let set = |r: &mut Self, a: Option<&AttributeValue>| r.line_of(ref_(a));
         match kind.as_str() {
             "IFCMATERIALLAYERSETUSAGE" => {
@@ -1513,7 +2040,7 @@ impl<'a> Reader<'a> {
         text(get(l.as_ref(), "Name"))
     }
 
-    fn layers(&mut self, ls: Option<&Line>, names: &mut Vec<String>, props: &mut Vec<(String, V, u8)>) {
+    fn layers(&mut self, ls: Option<&Line>, names: &mut Vec<String>, props: &mut Vec<(String, V, u32)>) {
         let items: Vec<Option<Line>> = refs(get(ls, "MaterialLayers")).into_iter().map(|x| self.line(x)).collect();
         *names = items
             .iter()
@@ -1522,9 +2049,12 @@ impl<'a> Reader<'a> {
                 if n.is_empty() { text(get(x.as_ref(), "Name")) } else { n }
             })
             .collect();
-        let thick: Vec<f64> = items
+        let thick: Vec<(f64, u32)> = items
             .iter()
-            .map(|x| self.metric(val(get(x.as_ref(), "LayerThickness"), true).to_number(), Dim::Len))
+            .map(|x| {
+                let t = val(get(x.as_ref(), "LayerThickness"), true).to_number();
+                self.metric(t, Some(UnitType::Len), None, false)
+            })
             .collect();
         let set_name = val(get(ls, "LayerSetName"), true);
         if set_name.truthy() {
@@ -1534,13 +2064,17 @@ impl<'a> Reader<'a> {
             let layers: Vec<String> = names
                 .iter()
                 .zip(&thick)
-                .map(|(n, t)| {
+                .map(|(n, &(t, unit))| {
                     let n = if n.is_empty() { "?" } else { n };
-                    format!("{n} {} mm", number_to_string(js_round(t * 1000.0)))
+                    if unit == 0 {
+                        format!("{n} {}", number_to_string(t))
+                    } else {
+                        format!("{n} {} mm", number_to_string(js_round(t * 1000.0)))
+                    }
                 })
                 .collect();
             props.push(("Layers".into(), V::Str(layers.join(" / ")), 0));
-            props.push(("Thickness".into(), V::Num(thick.iter().fold(0.0, |a, b| a + b)), U_M));
+            props.push(("Thickness".into(), V::Num(thick.iter().fold(0.0, |a, b| a + b.0)), thick[0].1));
         }
     }
 
@@ -1578,16 +2112,21 @@ impl<'a> Reader<'a> {
         out.into_iter().map(|(k, v)| self.prop(&k, &V::Str(v), 0)).collect()
     }
 
-    /// A measure converted to SI units where it is a length, area or volume.
-    fn measure(&self, a: Option<&AttributeValue>) -> (V, u8) {
-        let m = match a {
-            Some(AttributeValue::Typed { name, .. }) => measure_unit(name),
-            _ => None,
+    /// reader.ts `measure`: a value, a figure converted where the model states its unit (its property's own, else the
+    /// project's for its measure type).
+    fn measure(&mut self, a: Option<&AttributeValue>, own: Option<u32>) -> (V, u32) {
+        let (ty, temperature) = match a {
+            Some(AttributeValue::Typed { name, .. }) => {
+                (measure_type(name), &**name == "IFCTHERMODYNAMICTEMPERATUREMEASURE")
+            }
+            _ => (None, false),
         };
-        let v = val(a, true);
-        match (m, &v) {
-            (Some((unit, dim)), V::Num(n)) => (V::Num(self.metric(*n, dim)), unit),
-            _ => (v, 0),
+        match val(a, true) {
+            V::Num(n) => {
+                let (v, unit) = self.metric(n, ty, own, temperature);
+                (V::Num(v), unit)
+            }
+            v => (v, 0),
         }
     }
 
@@ -1629,14 +2168,16 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(l) = ql.as_ref() else { continue };
-            let Some(&(key, unit, dim)) = QTO_UNIT.iter().find(|(k, ..)| present(l.get(k))) else { continue };
-            let v = val(l.get(key), true);
-            let value = match dim {
-                Some(d) => V::Num(self.metric(v.to_number(), d)),
-                None => v,
-            };
+            let Some(&(key, q)) = QTO_TYPE.iter().find(|(k, _)| present(l.get(k))) else { continue };
+            let v = val(l.get(key), true).to_number();
+            let own = ref_(l.get("Unit"));
             let name = format!("{prefix}{}", text(l.get("Name")));
-            props.push(self.prop(&name, &value, unit));
+            let (value, unit) = match q {
+                Quantity::Measure(ty) => self.metric(v, Some(ty), own, false),
+                Quantity::Count => (v, U_PCS),
+                Quantity::Number => self.metric(v, None, own, false),
+            };
+            props.push(self.prop(&name, &V::Num(value), unit));
         }
     }
 
@@ -1654,23 +2195,29 @@ impl<'a> Reader<'a> {
             let mut unit = 0;
             let v = match kind.as_str() {
                 "IFCPROPERTYSINGLEVALUE" => {
-                    let (v, u) = self.measure(pl.get("NominalValue"));
+                    let (v, u) = self.measure(pl.get("NominalValue"), ref_(pl.get("Unit")));
                     unit = u;
                     v
                 }
                 "IFCPROPERTYENUMERATEDVALUE" => V::Str(join_list(list(pl.get("EnumerationValues")))),
                 "IFCPROPERTYLISTVALUE" => V::Str(join_list(list(pl.get("ListValues")))),
                 "IFCPROPERTYBOUNDEDVALUE" => {
-                    // "min – max" (the set point if given)
-                    let (lo, u1) = self.measure(pl.get("LowerBoundValue"));
-                    let (hi, u2) = self.measure(pl.get("UpperBoundValue"));
-                    let (sp, _) = self.measure(pl.get("SetPointValue"));
-                    unit = if u1 != 0 { u1 } else { u2 };
+                    // the set point, else "min – max unit"
+                    let own = ref_(pl.get("Unit"));
+                    let (lo, u1) = self.measure(pl.get("LowerBoundValue"), own);
+                    let (hi, u2) = self.measure(pl.get("UpperBoundValue"), own);
+                    let (sp, u3) = self.measure(pl.get("SetPointValue"), own);
+                    unit = [u1, u2, u3].into_iter().find(|u| *u != 0).unwrap_or(0);
                     if sp != V::Null {
                         sp
                     } else {
-                        let parts: Vec<V> = [lo, hi].into_iter().filter(|x| *x != V::Null).collect();
-                        V::Str(join(&parts, " – "))
+                        let parts: Vec<V> = [lo, hi].into_iter().filter(|x| *x != V::Null).map(clean).collect();
+                        let mut range = join(&parts, " – ");
+                        if unit != 0 {
+                            range = format!("{range} {}", self.unit_label(unit));
+                            unit = 0;
+                        }
+                        V::Str(range)
                     }
                 }
                 "IFCPROPERTYTABLEVALUE" => {
@@ -1694,7 +2241,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn write(&self, tree: &Node, elements: &[u8], elevations: &[(u32, f64)], hosts: &[(u32, u8, u32)]) -> Vec<u8> {
+    fn write(
+        &self,
+        tree: &Node,
+        elements: &[u8],
+        elevations: &[(u32, f64)],
+        hosts: &[(u32, u8, u32)],
+        groups: &[Group],
+        set_groups: &SetGroups,
+    ) -> Vec<u8> {
         use std::io::Write;
         let mut out = Vec::with_capacity(elements.len() + self.strings.len() * 24 + self.sets.len() * 64 + 1024);
         let _ = write!(out, "{{\"format\":\"omv-index\",\"version\":{WIRE_VERSION},\"schema\":");
@@ -1732,6 +2287,10 @@ impl<'a> Reader<'a> {
                 }
                 out.push(b']');
             }
+            if let Some(gs) = set_groups.get(&i) {
+                out.extend_from_slice(b",[],");
+                write_list(&mut out, gs.iter().map(|&g| g as u32));
+            }
             out.push(b']');
         }
         out.extend_from_slice(b"],\"elements\":[");
@@ -1752,8 +2311,57 @@ impl<'a> Reader<'a> {
             }
             let _ = write!(out, "[{e},{v},{h}]");
         }
+        out.extend_from_slice(b"],\"header\":");
+        let _ = serde_json::to_writer(&mut out, &FileHeader::read(self.bytes));
+        out.extend_from_slice(b",\"groups\":[");
+        for (i, g) in groups.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let _ = write!(out, "[{},{},{},", g.name, g.code, g.ty);
+            write_list(&mut out, g.up.iter().map(|&a| a as u32));
+            out.push(b']');
+        }
         out.extend_from_slice(b"]}");
         out
+    }
+}
+
+fn add_new(out: &mut Vec<u32>, some: &[u32]) {
+    for &x in some {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+}
+
+/// `FileHeader` of packages/core: who made the file, with what and when, as its header states it.
+#[derive(Default, serde::Serialize)]
+struct FileHeader {
+    author: String,
+    organization: String,
+    application: String,
+    time: String,
+}
+
+impl FileHeader {
+    /// `FILE_NAME(name, time_stamp, (author), (organization), preprocessor_version, originating_system, ..)`, with
+    /// IFClite's header reader (reader.ts: its twin, `parseSourceHeader`).
+    fn read(bytes: &[u8]) -> Self {
+        let window = &bytes[..bytes.len().min(MAX_HEADER_BYTES)];
+        let end = find_keyword_then(window, b"ENDSEC", Then::Semicolon).map_or(window.len(), |hit| hit.start);
+        let Some(record) = extract_record_args(&String::from_utf8_lossy(&window[..end]), "FILE_NAME") else {
+            return Self::default();
+        };
+        let args = split_top_level(&record);
+        let arg = |i: usize| args.get(i).map_or("", String::as_str);
+        let names = |i| decode_string_list(arg(i)).into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
+        Self {
+            author: names(2),
+            organization: names(3),
+            application: decode_opt_string(arg(5)).unwrap_or_default(),
+            time: decode_opt_string(arg(1)).unwrap_or_default(),
+        }
     }
 }
 

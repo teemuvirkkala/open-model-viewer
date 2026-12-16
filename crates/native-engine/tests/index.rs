@@ -9,11 +9,22 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use omv_native_engine::index::{IndexError, IndexStatus, build_in_thread};
+use omv_native_engine::index::{IndexError, IndexStatus, build_in_thread, placed};
 use omv_native_engine::model::Model;
 use serde_json::Value;
 
-const MODELS: &[&str] = &["omv-sample", "omv-index-features", "omv-index-ifc2x3", "omv-synthetic"];
+const MODELS: &[&str] = &[
+    "omv-sample",
+    "omv-index-features",
+    "omv-index-ifc2x3",
+    "omv-layers",
+    "omv-synthetic",
+    "omv-units",
+    "omv-units-feet",
+    "omv-unplaced",
+    "omv-copies-a",
+    "omv-copies-b",
+];
 
 fn models() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-models")
@@ -85,4 +96,30 @@ fn a_file_without_a_project_fails_cleanly() {
     let model = Model::open(&path).unwrap();
     let err = build_in_thread(&model, &IndexStatus::default()).unwrap_err();
     assert_eq!(err, IndexError::Failed("The file has no IfcProject".into()));
+}
+
+#[test]
+fn raw_utf8_text_reads_like_escaped_text() {
+    let escaped = std::fs::read_to_string(models().join("omv-index-features.ifc")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raw.ifc");
+    std::fs::write(&path, escaped.replace("\\X2\\00E4\\X0\\", "ä")).unwrap();
+    let index =
+        |path: &std::path::Path| build_in_thread(&Model::open(path).unwrap(), &IndexStatus::default()).unwrap().0;
+    assert!(index(&path) == index(&models().join("omv-index-features.ifc")));
+}
+
+#[test]
+fn building_elements_and_places_are_those_of_the_schemas() {
+    let text = std::fs::read_to_string(models().join("product-classes.json")).unwrap();
+    let classes: Value = serde_json::from_str(&text).unwrap();
+    for (kind, want) in [("building", true), ("place", true), ("other", false)] {
+        let names = classes[kind].as_array().unwrap();
+        assert!(!names.is_empty());
+        for n in names {
+            let n = n.as_str().unwrap();
+            assert_eq!(placed(&n.to_uppercase()), want, "{n}");
+        }
+    }
+    assert!(!placed("IFCRELNESTS") && !placed("IFCWALLTYPE") && !placed("IFCVENDORTHING") && placed("IFCSOLIDSTRATUM"));
 }

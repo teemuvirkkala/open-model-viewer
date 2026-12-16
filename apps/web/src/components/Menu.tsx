@@ -1,10 +1,13 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-// A menu or popover next to its button (or at a point): closed by a click outside, Esc or scrolling the page.
+// A menu or popover next to its button (or at a point): closed by a click outside, Esc or scrolling the page. Opened
+// with the keyboard, its first item has the focus; the arrows move between the items and Esc goes back to the button.
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 export type Anchor = { el: HTMLElement } | { x: number; y: number };
+
+const ITEM = '[role^="menuitem"]:not(:disabled)';
 
 export function Menu({
   anchor,
@@ -58,6 +61,7 @@ export function Menu({
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.stopPropagation();
+      if ("el" in anchor && ref.current?.contains(document.activeElement)) anchor.el.focus();
       onClose();
     };
     const resize = () => onClose();
@@ -71,6 +75,20 @@ export function Menu({
     };
   }, [anchor, onClose]);
 
+  const placed = pos != null;
+  useLayoutEffect(() => {
+    if (placed && "el" in anchor && anchor.el.matches(":focus-visible"))
+      ref.current?.querySelector<HTMLElement>(ITEM)?.focus();
+  }, [placed, anchor]);
+  const arrows = (e: React.KeyboardEvent) => {
+    const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    const items = [...(ref.current?.querySelectorAll<HTMLElement>(ITEM) ?? [])];
+    const at = items.indexOf(e.target as HTMLElement);
+    if (!step || at < 0) return;
+    e.preventDefault();
+    items[(at + step + items.length) % items.length].focus();
+  };
+
   return createPortal(
     <div
       ref={ref}
@@ -78,6 +96,7 @@ export function Menu({
       role="menu"
       aria-label={label}
       data-menu-open=""
+      onKeyDown={arrows}
       style={pos ? { left: pos.left, top: pos.top, maxHeight: pos.maxHeight } : { left: -9999, top: 0, maxHeight }}
     >
       {children}

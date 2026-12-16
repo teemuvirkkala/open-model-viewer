@@ -15,6 +15,8 @@ The web UI (`apps/web`) in a [Tauri 2](https://tauri.app) window for macOS, Wind
   drag and drop onto the window, File → Open Recent, or a path on the command line.
 - **Large models (1 GB+)** open with IFClite's native Rust engine: the file is mapped, never read into memory, and
   its geometry streams through a cache on disk, so the machine stays responsive (see *Native engine* below).
+- **Claude and other assistants (MCP).** `open-model-viewer --mcp` is a stdio MCP server with six tools
+  (see *Assistants* below). No network port: the server talks to the app through a pipe of the same user.
 - **Window size and position** are remembered between runs.
 - **`freezePrototype` is off**: a frozen `Object.prototype` makes IFClite's parser (decimal.js assigns `toString` on
   its own prototypes) throw on load, and the page would stay empty. The page's limits are the CSP and the capability.
@@ -28,6 +30,7 @@ The web UI (`apps/web`) in a [Tauri 2](https://tauri.app) window for macOS, Wind
 apps/desktop/
   package.json          scripts; @tauri-apps/cli
   scripts/csp.mjs       desktop CSP = web CSP + IPC
+  scripts/try-mcp.mjs   tries `--mcp` of a built app from end to end (also in CI)
   scripts/prepare-web.mjs  apps/web/dist → web-dist/ (Tauri's frontendDist), drops the <meta> CSP
   src-tauri/
     tauri.conf.json     window, CSP, bundle targets, file association, Windows installers (WebView2: skip), updater endpoint + public key
@@ -43,8 +46,12 @@ apps/desktop/
     src/webview2.rs     Windows: startup message when the WebView2 Runtime is missing (never downloads)
     windows/hooks.nsh   NSIS .exe: asks before downloading WebView2 from Microsoft, checks its signature
     windows/webview2.wxs  .msi: launch condition, blocks the install without WebView2 (no download)
+    src/window.rs       starting in the background and showing the window
+    src/mcp.rs          an assistant's questions to the page, and the page's answers back
     src/native_engine.rs  the native IFClite engine as commands (IFClite's host contract + ours)
 crates/native-engine/     the engine itself, free of Tauri: mmap, geometry → tile cache, picking, model index, lazy properties
+crates/mcp/               the MCP server (`--mcp`), its tools (tools.json) and the pipe to the app, free of Tauri
+apps/claude-plugin/       what Claude installs: the .mcpb extension's manifest, the plugin, start.mjs that finds the app
 packages/desktop-bridge/  TypeScript side: DesktopHost for the web UI, createNativeEngine() adapter
 ```
 
@@ -138,6 +145,8 @@ download the next version by hand. To replace the pair: generate a new one, put 
 | Windows | secrets `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`; variables `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERTIFICATE_PROFILE` | Azure Trusted Signing via `trusted-signing-cli`, fewer SmartScreen warnings |
 
 The workflow exports each group only when its secrets exist, so an unset group means unsigned, not a failed build.
+On macOS that is an ad-hoc signature (`bundle.macOS.signingIdentity`: `-`; `APPLE_SIGNING_IDENTITY` overrides it):
+without any, the app's signature is broken and a downloaded app can show as damaged.
 
 ## Installing unsigned builds
 
@@ -200,7 +209,7 @@ could keep, so the geometry goes to disk and the page takes it a piece at a time
  native_model_index(cacheKey) ─────────▶  the full model index (compact JSON, raw bytes), from <cacheKey>/ if
                                           cached, else built from the mapped file and cached there
  native_index_status(cacheKey)  ◀───────  its progress while it is built (polled)
- native_properties(cacheKey, id), native_spatial_tree, native_storeys ─▶ lazy, from the mapped file
+ native_spatial_tree(cacheKey), native_storeys ─▶ lazy, from the mapped file
  native_cancel(cacheKey)                   stops meshing between chunks (removes the half-made cache entry) and
                                           a running index build
 ```
@@ -287,6 +296,40 @@ open, Shift replaces); of several files at once the rest are added. Rust counts 
 open next to itself. Nothing is refused for its size: `openWarning()` decides when the user is warned (the models
 together above their threshold) and the user chooses next to, in place of, or cancel. The warning shows the total size
 and the machine's memory (`NativeEngineStatus.memory`).
+
+## Assistants (MCP)
+
+```
+assistant ── stdio ── open-model-viewer --mcp ── pipe ── the running app ── event, commands ── page
+                      crates/mcp                         src/mcp.rs                            apps/web/src/mcp.ts → actions.ts
+```
+
+- **The server is a messenger.** It answers `initialize` and `tools/list` itself (`crates/mcp/tools.json`) and passes a
+  tool call on as one JSON line. The first call starts the app if it is not running: `--background`, no window.
+- **The answers are made in the page** (`apps/web/src/actions.ts`) with the code of the table, so the figures are the
+  table's. The actions know nothing of MCP. `apps/web/test/actions.test.ts` compares them with the table.
+- **The pipe:** a Unix socket in a folder only the user may open (0700), on Windows a named pipe whose access list has
+  only its owner and which refuses remote clients (`crates/mcp/src/pipe.rs`).
+- **Without a window** the app reads only the model's data, no geometry. `show`, or the user opening the app, brings the
+  window up and opens the models again with their geometry. So does a question about models with the same GlobalId twice:
+  only their geometry tells whether it is the same part. Such an app quits when the assistant has gone.
+- **Files:** `open_model` takes an `.ifc` path or asks the user in the file dialog; `export_table` writes a new file to
+  the Downloads folder and never over an old one.
+
+**The command line** (`crates/mcp/src/cli.rs`): `open-model-viewer quantities talo.ifc …` is the same questions asked
+through the same pipe, one command at a time: `open_model` for each file, then the tool, printed as answered. `lib.rs`
+takes the arguments as a command when the first one is a command's name, `--help` or `--version`; anything else is still
+files to open. `quantities --format csv` and `export --out` take the file `export_table` saved in Downloads and move it.
+A Windows release build is a window program: `mcp.rs` attaches it to the console it was started in when it has no
+stdout. Against a real app: `OMV_APP=<the app> cargo test -p omv-mcp --test cli -- --ignored`.
+
+Try a built app, with a config folder and pipe of its own if you give it another `identifier`:
+
+```bash
+node apps/desktop/scripts/try-mcp.mjs target/release/open-model-viewer
+```
+
+Add `--plugin` to go through `apps/claude-plugin/start.mjs` (it finds the installed app; `OMV_APP` names another one).
 
 ## Web UI integration (`@open-model-viewer/desktop-bridge`)
 

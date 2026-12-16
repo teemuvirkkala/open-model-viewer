@@ -25,3 +25,13 @@ export function dragResize(
   el.addEventListener("pointerup", up);
   el.addEventListener("pointercancel", up);
 }
+
+/** On a list's mousedown: Shift+click picks a range of its rows, not of the page's text. */
+export function noTextRange(e: { shiftKey: boolean; preventDefault: () => void }): void {
+  if (e.shiftKey) e.preventDefault();
+}
+
+/** A double click on a row's own buttons (its eye, its fold) is two quick clicks of them, not the row's double click. */
+export function onRowButton(e: React.MouseEvent): boolean {
+  return !!(e.target as Element).closest?.(".eye, .twisty");
+}

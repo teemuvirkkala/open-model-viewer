@@ -30,6 +30,7 @@ import {
   viewOf,
   workbook,
 } from "../../src/index.ts";
+import { checkGroupings } from "./groupings.ts";
 import { stepCounts } from "./summary.ts";
 
 export interface InvariantOptions {
@@ -117,6 +118,7 @@ export function checkInvariants(m: ModelIndex, opts: InvariantOptions = {}): str
       bad(`elements of ${cls}: ${ds.rows.length} rows, ${of.length} elements`);
   }
 
+  for (const ds of [items, rooms]) checkGroupings(ds, bad);
   for (const ds of [items, rooms]) checkTable(ds, opts.groupings, bad);
   for (const ds of [items, rooms]) checkFilters(ds, opts.groupings, bad);
 
@@ -126,6 +128,7 @@ export function checkInvariants(m: ModelIndex, opts: InvariantOptions = {}): str
     const { ds, keys } = withFigureColumns(m, building, agg);
     if (!keys.length) continue;
     const groupings = agg === "value" ? [[keys[0]], ["cls", keys[0]], ["storey", ...keys.slice(0, 2)]] : undefined;
+    if (agg === "value") checkGroupings(ds, bad);
     checkTable({ ...ds, id: `elements with ${keys.length} property figures as ${agg}` }, groupings, bad);
   }
 
@@ -268,8 +271,7 @@ function checkFilters(ds: Dataset, groupings: string[][] | undefined, bad: Bad):
         if (x.values?.length && !x.values.includes(empty ? EMPTY : String(v))) return false;
         if (x.min != null || x.max != null) {
           if (typeof v !== "number") return false;
-          const p = 10 ** (ds.cols.find((c) => c.key === k)?.digits ?? 2);
-          const s = Math.round(v * p) / p;
+          const s = asShown(v, ds.cols.find((c) => c.key === k)?.digits ?? 2);
           if ((x.min != null && s < x.min) || (x.max != null && s > x.max)) return false;
         }
         return true;
@@ -298,6 +300,18 @@ function shared(rows: readonly Row[], key: string): number | null {
   return vs.size === 1 && typeof v === "number" ? v : null;
 }
 
+/** A figure as the table shows it: its column's decimals, below 1 at least three significant digits. */
+const asShown = (v: number, digits: number) => {
+  const small = { maximumSignificantDigits: 3, roundingPriority: "morePrecision" };
+  return Number(
+    new Intl.NumberFormat("en", {
+      maximumFractionDigits: digits,
+      useGrouping: false,
+      ...(Math.abs(v) < 1 && Math.abs(v) >= 1e-12 ? small : {}),
+    }).format(v),
+  );
+};
+
 /** The CSV's total line is the table's total; its lines add up to it (within their rounding). */
 function checkCsv(ds: Dataset, keys: string[], total: Record<string, number | null>, where: string, bad: Bad): void {
   const sep = ";";
@@ -309,13 +323,13 @@ function checkCsv(ds: Dataset, keys: string[], total: Record<string, number | nu
   ds.cols.forEach((c, i) => {
     if (c.num && c.noSum && i > 0) {
       const v = shared(ds.rows, c.key);
-      const want = v == null ? null : Number(v.toFixed(c.digits ?? 2));
+      const want = v == null ? null : asShown(v, c.digits ?? 2);
       if (parse(last[i]) !== want) bad(`${where}: CSV total ${c.key} ${last[i]} ≠ the rows' shared value ${v}`);
     }
     if (!c.num || c.noSum || i === 0) return;
     const t = total[c.key];
     const shown = parse(last[i]);
-    const want = t == null ? null : Number(t.toFixed(c.digits ?? 2));
+    const want = t == null ? null : asShown(t, c.digits ?? 2);
     if (shown !== want) bad(`${where}: CSV total ${c.key} ${shown} ≠ ${want}`);
     const sum = body.reduce((a, r) => a + (parse(r[i]) ?? 0), 0);
     // each line is rounded to the column's digits
@@ -355,7 +369,7 @@ function checkXlsx(ds: Dataset, keys: string[], total: Record<string, number | n
         ...m[4].matchAll(
           /<c r="([A-Z]+)\d+"( t="inlineStr")?(?: s="(\d+)")?>(?:<v>([^<]*)<\/v>|<is><t[^>]*>([^<]*)<\/t><\/is>)<\/c>/g,
         ),
-      ].map((c) => [c[1], { bold: c[3] === "1" || c[3] === "3", num: c[4] != null ? Number(c[4]) : null }]),
+      ].map((c) => [c[1], { bold: c[3] === "1" || Number(c[3]) >= 17, num: c[4] != null ? Number(c[4]) : null }]),
     ),
   }));
   const col = (i: number) => {
@@ -366,17 +380,17 @@ function checkXlsx(ds: Dataset, keys: string[], total: Record<string, number | n
   const body = rows.slice(1, -1);
   const last = rows[rows.length - 1];
   const boldRow = (r: (typeof rows)[number]) => [...r.cells.values()].some((c) => c.bold);
-  const r6 = (v: number) => Math.round(v * 1e6) / 1e6;
+  const r12 = (v: number) => Number(v.toPrecision(12));
   ds.cols.forEach((c: Col, i) => {
     if (c.num && c.noSum && i > 0) {
       const v = shared(ds.rows, c.key);
       const shown = last?.cells.get(col(i))?.num ?? null;
-      if ((v == null ? null : r6(v)) !== shown) bad(`${where}: workbook total ${c.key} ${shown} ≠ shared value ${v}`);
+      if ((v == null ? null : r12(v)) !== shown) bad(`${where}: workbook total ${c.key} ${shown} ≠ shared value ${v}`);
     }
     if (!c.num || c.noSum || i === 0) return;
     const t = total[c.key];
     const shown = last?.cells.get(col(i))?.num ?? null;
-    if ((t == null ? null : r6(t)) !== shown) bad(`${where}: workbook total ${c.key} ${shown} ≠ ${t}`);
+    if ((t == null ? null : r12(t)) !== shown) bad(`${where}: workbook total ${c.key} ${shown} ≠ ${t}`);
     const items = body.filter((r) => !boldRow(r)).reduce((a, r) => a + (r.cells.get(col(i))?.num ?? 0), 0);
     const tol = body.length * 1e-6 + 1e-9;
     if (t != null && Math.abs(items - t) > tol) bad(`${where}: workbook items' ${c.key} ${items} ≠ total ${t}`);
